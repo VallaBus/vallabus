@@ -1187,7 +1187,11 @@ const FUTURE_BUDGET = 18000;
 function hasValidFutureSchedule(card, now = Date.now()) {
     const receipt = refreshState.receipts.get(card);
     return receipt?.realtime === false && Number.isFinite(receipt.arrival) &&
-        receipt.arrival > now && new Date(receipt.arrival).toDateString() !== new Date(now).toDateString();
+        receipt.arrival > now && (new Date(receipt.arrival).toDateString() !== new Date(now).toDateString() ||
+        // At midnight a previously verified next-day schedule becomes today's
+        // schedule. Keep it visible during date revalidation, not a blank card.
+        (Number.isFinite(receipt.received) && new Date(receipt.received).toDateString() !==
+            new Date(receipt.arrival).toDateString()));
 }
 function favoriteSnapshot() {
     const stored = JSON.parse(localStorage.getItem('busLines') || '[]');
@@ -2812,8 +2816,31 @@ async function elegirBusMasCercano(buses, stopNumber, lineNumber, routeId = null
     let fechaHoraLlegadaMinima = Infinity;
 
     const hoy = new Date();
-    const currentHour = hoy.getHours();
-    const yesterdayDate = getYesterdayDate();
+    // GTFS service dates belong to Madrid, not the browser's locale. A
+    // 24+ hour belongs to the preceding service date, not its arrival date.
+    const madridFormatter = new Intl.DateTimeFormat('en-GB', {
+        timeZone:'Europe/Madrid', year:'numeric', month:'2-digit', day:'2-digit',
+        hour:'2-digit', hourCycle:'h23'
+    });
+    const madridParts = date => Object.fromEntries(madridFormatter.formatToParts(date).map(part => [part.type, part.value]));
+    const dateKey = (date, offset = 0) => {
+        if (!Number.isFinite(date.getTime())) return null;
+        const parts = madridParts(date);
+        const day = new Date(Date.UTC(Number(parts.year), Number(parts.month)-1, Number(parts.day)+offset));
+        return String(day.getUTCFullYear()).padStart(4,'0') +
+            String(day.getUTCMonth()+1).padStart(2,'0') + String(day.getUTCDate()).padStart(2,'0');
+    };
+    const todayDate = dateKey(hoy);
+    const currentHour = Number(madridParts(hoy).hour);
+    const yesterdayDate = dateKey(hoy,-1);
+    const serviceDateOf = bus => {
+        const schedule = bus?.scheduled;
+        const hour = /^(\d{1,3}):[0-5]\d:[0-5]\d$/.exec(schedule?.llegada || '');
+        return hour ? dateKey(new Date(schedule.fechaHoraLlegada), -Math.floor(Number(hour[1])/24)) : null;
+    };
+    const primaryHasToday = Object.values(buses).some(bus => serviceDateOf(bus) === todayDate);
+    let todayChecked = primaryHasToday;
+    let yesterdayUnavailable = false;
 
     // Función auxiliar para buscar el bus más cercano
     const buscarBusMasCercano = (buses, tripIdBusLlegado = null) => {
@@ -2842,21 +2869,65 @@ async function elegirBusMasCercano(buses, stopNumber, lineNumber, routeId = null
         return busMasCercano;
     };
 
-    // Verificar si la hora actual está entre las 0:00 y las 5:00
-    if (currentHour >= 0 && currentHour < 5) {
-        // Consultar primero los buses programados del día anterior por si hay buses nocturnos
-        // se consideran nocturnos si llegan entre las 0:00 y las 5:00
-        const busesYesterdayData = await fetchScheduledBuses(stopNumber, lineNumber, yesterdayDate, routeId, signal);
-        if (!busesYesterdayData || signal?.aborted) throw new Error('Schedule unavailable');
-        const busesYesterday = combineBusData(busesYesterdayData || {lineas: []}, lineNumber, identityId);
-        // Agrupar los datos de ayer y hoy por trip_id
-        const combinedData = combineBusDataFromTwoDays(buses, busesYesterday[lineNumber] || {});
-        if (combinedData) {
-            busMasCercanoHoy = buscarBusMasCercano(combinedData);
+    const arrival = bus => Date.parse(bus?.realTime?.fechaHoraLlegada || bus?.scheduled?.fechaHoraLlegada);
+    const chooseEarlier = (a,b) => {
+        if (!a) return b;
+        if (!b) return a;
+        // For the same exact dated scheduled trip a verified current RT row
+        // wins over its scheduled time. Never blend repeating IDs across days.
+        if (a.scheduled?.tripId != null && a.scheduled.tripId === b.scheduled?.tripId &&
+            a.scheduled.fechaHoraLlegada === b.scheduled.fechaHoraLlegada) {
+            if (a.realTime) return a;
+            if (b.realTime) return b;
         }
-    } else {
-        // Buscar en el día actual
-        busMasCercanoHoy = buscarBusMasCercano(buses);
+        return arrival(a) <= arrival(b) ? a : b;
+    };
+    const datedRows = (data, requestedDate) => {
+        if (!Array.isArray(data?.lineas) ||
+            (Array.isArray(data.parada) && data.parada.some(stop =>
+                stop?.datosFecha !== undefined && String(stop.datosFecha) !== requestedDate))) return null;
+        const selected = selectRouteRows(data,lineNumber,identityId);
+        if (!selected.length && data.lineas.length) return null;
+        // A nonempty response from another service day is not an authoritative
+        // empty timetable for the requested day. Never advance on that error.
+        for (const row of selected) {
+            if (!Array.isArray(row?.horarios) ||
+                row.horarios.some(scheduled => serviceDateOf({scheduled}) !== requestedDate)) return null;
+        }
+        return combineBusData({lineas:selected.map(row => ({...row,realtime:[]}))},
+            lineNumber, identityId)[lineNumber] || {};
+    };
+    const checkToday = async () => {
+        if (todayChecked) return;
+        const data = await fetchScheduledBuses(stopNumber, lineNumber, todayDate, routeId, signal);
+        if (signal?.aborted) throw new Error('Cancelled');
+        const rows = datedRows(data,todayDate);
+        if (rows === null) {
+            // Unknown today is not evidence that the next service is tomorrow.
+            if (!busMasCercanoHoy) throw new Error('Schedule unavailable');
+            return;
+        }
+        todayChecked = true;
+        busMasCercanoHoy = chooseEarlier(busMasCercanoHoy,buscarBusMasCercano(rows));
+    };
+    busMasCercanoHoy = buscarBusMasCercano(buses);
+    if (currentHour < 5) {
+        const busesYesterdayData = await fetchScheduledBuses(stopNumber, lineNumber, yesterdayDate, routeId, signal);
+        if (signal?.aborted) throw new Error('Cancelled');
+        const yesterdayRows = datedRows(busesYesterdayData,yesterdayDate);
+        if (yesterdayRows !== null) {
+            // Only verified 24+ service from yesterday arriving this morning.
+            // Compare cohorts as separate candidates: urban trip IDs recur.
+            const overnight = Object.fromEntries(Object.entries(yesterdayRows).filter(([,bus]) => {
+                const arrivalDate = new Date(bus.scheduled?.fechaHoraLlegada);
+                return serviceDateOf(bus) === yesterdayDate && dateKey(arrivalDate) === todayDate &&
+                    Number(madridParts(arrivalDate).hour) < 5 && arrivalDate > hoy;
+            }));
+            busMasCercanoHoy = chooseEarlier(busMasCercanoHoy,buscarBusMasCercano(overnight));
+        } else yesterdayUnavailable = true;
+        // Even a valid overnight candidate may be later than today's first
+        // departure if the undated response was cached before midnight.
+        if (busMasCercanoHoy && !todayChecked) await checkToday();
     }
 
     // Verificar si el bus más cercano ya llegó (hora realtime pasada)
@@ -2876,15 +2947,17 @@ async function elegirBusMasCercano(buses, stopNumber, lineNumber, routeId = null
         if (signal?.aborted) throw new Error("Cancelled");
         if (onNoToday) onNoToday();
         if (deferFuture) return {pendingFuture:true};
+        if (!todayChecked) await checkToday();
+        if (!busMasCercanoHoy && yesterdayUnavailable) throw new Error('Schedule unavailable');
         const maxDaysToLookAhead = 10; // Límite de días a buscar
-        for (let i = 1; i <= maxDaysToLookAhead; i++) {
-            const futureDate = getFutureDate(i);
+        for (let i = 1; !busMasCercanoHoy && i <= maxDaysToLookAhead; i++) {
+            const futureDate = dateKey(hoy,i);
             // Realizar una llamada a la API para obtener los buses programados de i días en el futuro
             const scheduledBusesFuture = await fetchScheduledBuses(stopNumber, lineNumber, futureDate, routeId, signal);
-            if (!scheduledBusesFuture || signal?.aborted) throw new Error("Schedule unavailable");
+            if (signal?.aborted) throw new Error("Cancelled");
             // Agrupar los datos por trip_id para una mejor búsqueda
-            const combinedData = combineBusData(scheduledBusesFuture || {lineas: []}, lineNumber, identityId);
-            let busesLinea = combinedData[lineNumber];
+            const busesLinea = datedRows(scheduledBusesFuture,futureDate);
+            if (busesLinea === null) throw new Error("Schedule unavailable");
             if (busesLinea) {
                 busMasCercanoHoy = buscarBusMasCercano(busesLinea);
                 if (busMasCercanoHoy) break;

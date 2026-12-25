@@ -249,3 +249,67 @@ test('next panel rejects missing/mismatched IDs and only falls back to an exact 
     assert.equal(rows[1].scheduled,null);
     assert.equal(rows[1].realTime.tripId,'live');
 });
+
+test('Madrid midnight validates current service date before tomorrow and keeps 24+ candidates separate', async () => {
+    class Clock extends Date {
+        constructor(...args) { super(...(args.length?args:['2026-12-25T23:01:00Z'])); }
+    }
+    const schedules=(...horarios)=>({lineas:[{linea:'A',lineaId:'route',horarios,realtime:[]}]});
+    const row=(trip_id,llegada,fechaHoraLlegada)=>({trip_id,llegada,fechaHoraLlegada,destino:'TEST'});
+    const old=row('old','23:00:00','2026-12-25T23:00:00+01:00');
+    const today=row('same','07:00:00','2026-12-26T07:00:00+01:00');
+    const overnight=row('same','24:10:00','2026-12-26T00:10:00+01:00');
+    const earlier=row('same','00:05:00','2026-12-26T00:05:00+01:00');
+    const tomorrow=row('next','07:00:00','2026-12-27T07:00:00+01:00');
+    const run=async (primary, byDate, options={})=>{
+        const calls=[];
+        const c=vm.createContext({Date:Clock,selectRouteRows:(d,code,id)=>d.lineas.filter(r=>r.lineaId===id),
+            fetchScheduledBuses:async (stop,code,date,route,signal)=>{calls.push(date);if(options.abortAt===date) options.controller.abort();return byDate[date];}});
+        vm.runInContext(section('function combineBusData(', '/**'),c);
+        vm.runInContext(section('async function elegirBusMasCercano(', '/**'),c);
+        const buses=c.combineBusData(schedules(...primary),'A','route').A;
+        let result,error;
+        try {result=await c.elegirBusMasCercano(buses,'1','A','route','route',options.controller?.signal);}
+        catch(e){error=e.message;}
+        return {result,error,calls};
+    };
+    let x=await run([today],{20261225:schedules()});
+    assert.equal(x.result.scheduled.fechaHoraLlegada,today.fechaHoraLlegada);
+    assert.deepEqual(x.calls,['20261225']); // no explicit today when undated current cohort proven
+    x=await run([old],{20261225:schedules(),20261226:schedules(today)});
+    assert.equal(x.result.scheduled.fechaHoraLlegada,today.fechaHoraLlegada);
+    assert.deepEqual(x.calls,['20261225','20261226']);
+    x=await run([today],{20261225:schedules(overnight)});
+    assert.equal(x.result.scheduled.fechaHoraLlegada,overnight.fechaHoraLlegada);
+    assert.equal(x.result.route.horarios[0].llegada,'24:10:00');
+    x=await run([old],{20261225:schedules(overnight),20261226:schedules(earlier)});
+    assert.equal(x.result.scheduled.fechaHoraLlegada,earlier.fechaHoraLlegada);
+    assert.deepEqual(x.calls,['20261225','20261226']);
+    x=await run([today],{20261225:null});
+    assert.equal(x.result.scheduled.fechaHoraLlegada,today.fechaHoraLlegada);
+    x=await run([old],{20261225:schedules(),20261226:null,20261227:schedules(tomorrow)});
+    assert.match(x.error,/unavailable/);assert.deepEqual(x.calls,['20261225','20261226']);
+    // A cached/wrong-date or malformed response cannot authorize skipping a day.
+    x=await run([old],{20261225:schedules(),20261226:schedules(old),20261227:schedules(tomorrow)});
+    assert.match(x.error,/unavailable/);assert.deepEqual(x.calls,['20261225','20261226']);
+    x=await run([old],{20261225:schedules(),20261226:{...schedules(),parada:[{datosFecha:'20261225'}]},20261227:schedules(tomorrow)});
+    assert.match(x.error,/unavailable/);assert.deepEqual(x.calls,['20261225','20261226']);
+    x=await run([old],{20261225:schedules(),20261226:schedules(),20261227:schedules(today)});
+    assert.match(x.error,/unavailable/);assert.deepEqual(x.calls,['20261225','20261226','20261227']);
+    x=await run([old],{20261225:schedules(),20261226:schedules(),20261227:schedules(tomorrow)});
+    assert.equal(x.result.scheduled.fechaHoraLlegada,tomorrow.fechaHoraLlegada);
+    assert.deepEqual(x.calls,['20261225','20261226','20261227']);
+    const controller=new AbortController();
+    x=await run([old],{20261225:schedules(),20261226:schedules(today)},{controller,abortAt:'20261226'});
+    assert.match(x.error,/Cancelled/);assert.deepEqual(x.calls,['20261225','20261226']);
+});
+
+test('a verified next-day programmed receipt stays visible during midnight rollover revalidation', () => {
+    const {context:c}=setup(), card={};
+    const now=Date.parse('2026-12-26T00:01:00+01:00');
+    c.record={card,realtime:false,received:Date.parse('2026-12-25T23:59:00+01:00'),arrival:Date.parse('2026-12-26T07:12:00+01:00')};
+    vm.runInContext('refreshState.receipts.set(record.card,record)',c);
+    assert.equal(c.hasValidFutureSchedule(card,now),true);
+    c.record.received=now;
+    assert.equal(c.hasValidFutureSchedule(card,now),false);
+});
