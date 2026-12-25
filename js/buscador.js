@@ -340,6 +340,8 @@ document.getElementById('lineNumber').addEventListener('focus', async function()
     const stopData = await resolveStopMetadata(stopNumber);
 
     if (stopData) {
+        const destinations = await getBusDestinationsForStop(stopNumber);
+        if (getSelectedStopNumber() !== stopNumber || document.activeElement !== this) return;
         const lineSuggestions = [
             ...(stopData.lineas.ordinarias || []), 
             ...(stopData.lineas.poligonos || []), 
@@ -349,7 +351,7 @@ document.getElementById('lineNumber').addEventListener('focus', async function()
             ...(stopData.lineas.universidad || [])
         ].flatMap(line => {
             const choices = stopRouteChoices(stopNumber, line, stopData.lineas?.detalle || []);
-            return choices.length ? choices.map(route => ({linea: line, route})) : [{linea: line}];
+            return choices.length ? choices.map(route => ({linea: line, route, destination: routeDestinationLabel(route, destinations[line] || [], choices.length > 1)})) : [{linea: line, destination: routeDestinationLabel(null, destinations[line] || [])}];
         });
 
         displayLineSuggestions(lineSuggestions);
@@ -415,9 +417,10 @@ function displayLineSuggestions(buses) {
         resultElement.setAttribute('tabindex', '0');
         resultElement.setAttribute('aria-label', `Añadir línea ${bus.linea}`);
         resultElement.appendChild(lineElement);
-        if (bus.route) {
+        if (bus.destination) {
             const description = document.createElement('span');
-            description.textContent = bus.route.nombreLinea || bus.route.operador || routeIdOf(bus.route);
+            description.className = 'line-suggestion-destination';
+            description.textContent = bus.destination;
             resultElement.appendChild(description);
         }
 

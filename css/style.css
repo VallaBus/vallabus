@@ -3,7 +3,7 @@
  * The imports intentionally preserve the original cascade order while each
  * contiguous block has a functional owner.
  */
-@import url("01-foundation-shell.css");
+@import url("01-foundation-shell.css?v=20261225-selector-fix");
 @import url("02-favorites-welcome.css");
 @import url("03-stops-lines.css?v=20260811-3");
 @import url("04-status-nearby-map.css?v=20260811-1");

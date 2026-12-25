@@ -422,11 +422,20 @@ button#installIosButton {
 }
 
 #lineSuggestions .line-suggestion {
-    display: inline-block;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-width: calc(100% - 24px);
     margin: 10px 0px 10px 12px;
 }
 
+#lineSuggestions .line-suggestion-destination {
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
 #lineSuggestions .line-suggestion span.linea {
+    flex-shrink: 0;
     border-radius: 10px;
     min-width: 24px;
     text-align: center;

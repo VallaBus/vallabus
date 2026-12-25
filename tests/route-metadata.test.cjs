@@ -49,3 +49,27 @@ test('full stop refresh removes stale routes and colors', () => {
     assert.equal(choices[0].lineaId, 'new');
     assert.equal(context.routeColors(choices[0]), null);
 });
+
+test('destination labels use trip headsigns for the selected stop and route', () => {
+    context.rememberStopRoutes('634', [
+        {linea:'3',lineaId:'3',nombreLinea:'Las Flores - Giron (Cementerio Contiendas)',destino:'C. CONTIENDAS',horarios:[{destino:'GIRON'},{destino:'C. CONTIENDAS'},{destino:'GIRON'}]},
+        {linea:'3',lineaId:'x',operador:'Otro',nombreLinea:'Otra ruta',destino:'CENTRO',horarios:[]}
+    ], true);
+    const [a,b] = context.stopRouteChoices('634','3');
+    assert.equal(context.routeDestinationLabel(a), 'GIRON / C. CONTIENDAS');
+    assert.equal(context.routeDestinationLabel(b, ['GIRON'], true), 'CENTRO · Otro');
+    assert.equal(context.routeDestinationLabel({lineaId:'x',operador:'Otro'}, ['GIRON'], true), 'Otro');
+    assert.equal(context.routeDestinationLabel(null, ['PZA. ESPAÑA']), 'PZA. ESPAÑA');
+});
+
+
+test('full-stop destinations survive partial favorite refresh; malformed fields are safe', () => {
+    context.rememberStopRoutes('634-dual', [{linea:'3',lineaId:'3',horarios:[{destino:'GIRON'},{destino:'C. CONTIENDAS'}]}], true);
+    const full = ['GIRON','C. CONTIENDAS'];
+    context.rememberStopRoutes('634-dual', [{linea:'3',lineaId:'3',horarios:[{destino:'GIRON'}]}]);
+    const [route] = context.stopRouteChoices('634-dual','3');
+    assert.equal(context.routeDestinationLabel(route, full), 'GIRON / C. CONTIENDAS');
+    assert.equal(context.routeDestinationLabel(route, full, true), 'GIRON · 3');
+    assert.deepEqual(plain(context.routeDestinations({horarios: {}, destinos: 'invalid'})), []);
+    assert.deepEqual(plain(context.routeDestinations({horarios: [null, {}, {destino:' GIRON '}], destinos: null})), ['GIRON']);
+});

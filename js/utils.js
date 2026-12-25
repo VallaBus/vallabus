@@ -741,8 +741,8 @@ function showSuccessPopUp(message, elementId = null) {
     if (elementId) {
         successMessage.innerHTML = `${message} <p><a href="#">Clic para ver</a></p>`;
 
-        successMessage.addEventListener('click', function() {
-            event.preventDefault;
+        successMessage.addEventListener('click', function(event) {
+            event.preventDefault();
             const elementToScroll = document.getElementById(elementId);
             scrollToElement(elementToScroll);
             successMessage.classList.remove('show');

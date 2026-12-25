@@ -25,6 +25,24 @@ function routeColors(route) {
     const text = validRouteHex(route?.colorTexto);
     return { background, text: text || safeText };
 }
+function cleanDestinations(values) {
+    return Array.isArray(values) ? [...new Set(values.filter(value => typeof value === 'string').map(value => value.trim()).filter(Boolean))] : [];
+}
+function routeDestinations(route) {
+    const tripDestinations = cleanDestinations(Array.isArray(route?.horarios) ? route.horarios.map(trip => trip?.destino) : []);
+    const known = tripDestinations.length ? tripDestinations : cleanDestinations(route?.destinos);
+    return known.length ? known : cleanDestinations([route?.destino]);
+}
+function routeDestinationLabel(route, fallback = [], ambiguous = false) {
+    const specific = routeDestinations(route);
+    const complete = cleanDestinations(fallback);
+    // The full-stop response has every direction; a favorite refresh can contain only a subset.
+    // Never combine another operator's destinations when public line codes collide.
+    const values = !ambiguous && complete.length ? complete : specific;
+    const destination = values.join(' / ');
+    const source = ambiguous ? String(route?.operador || routeIdOf(route) || '') : '';
+    return [destination, source].filter(Boolean).join(' · ');
+}
 function rememberStopRoutes(stop, routes, complete = false) {
     if (!Array.isArray(routes)) return;
     let cache = routeMetadataByStop.get(String(stop));
@@ -34,7 +52,7 @@ function rememberStopRoutes(stop, routes, complete = false) {
         const id = routeIdOf(route);
         if (id) {
             const {linea, codigoPublico, lineaId, operador, nombreLinea, colorLinea, colorTexto, destino} = route;
-            cache.set(id, {linea, codigoPublico, lineaId, operador, nombreLinea, colorLinea, colorTexto, destino});
+            cache.set(id, {...cache.get(id), linea, codigoPublico, lineaId, operador, nombreLinea, colorLinea, colorTexto, destino, destinos: routeDestinations(route).length ? routeDestinations(route) : (cache.get(id)?.destinos || [])});
         }
     }
 }

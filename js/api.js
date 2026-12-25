@@ -888,11 +888,11 @@ async function addBusLine(stopNumber, lineNumber, confirm = false, routeId = nul
                 saveBusLines(busLines);
                 updateBusList(false);
 
-                const elementId = `${stopNumber}-${lineNumber}`;
+                const elementId = favoriteElementId({stopNumber, lineNumber, routeId});
                 showSuccessPopUp('Línea añadida al final de tu lista', elementId);
             } else {
                 // Si ya la teniamos añadida avisamos.
-                const elementId = `${stopNumber}-${lineNumber}`;
+                const elementId = favoriteElementId({stopNumber, lineNumber, routeId});
                 showSuccessPopUp('Ya tienes esa línea añadida', elementId);
             }
 
@@ -953,11 +953,11 @@ async function showLineSelectionDialog(stopData, onlyCode = null) {
     for (const line of (onlyCode ? [onlyCode] : [...new Set(allLines)])) {
         const choices = stopRouteChoices(stopData.parada.numero, line, stopData.lineas?.detalle || []);
         if (choices.length) {
-            choices.forEach(route => options.push({ line: String(line), route }));
+            choices.forEach(route => options.push({ line: String(line), route, ambiguous: choices.length > 1 }));
         } else options.push({ line: String(line), route: null });
     }
-    options.forEach(({line, route}, index) => {
-        const description = route?.nombreLinea || route?.operador || (destinations[line] || ['Destino desconocido']).join(' / ');
+    options.forEach(({line, route, ambiguous}, index) => {
+        const description = routeDestinationLabel(route, destinations[line] || [], ambiguous) || 'Destino desconocido';
         dialogContent += `
             <label class="line-pill">
                 <input type="checkbox" name="line" value="${index}">
