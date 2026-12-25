@@ -7,9 +7,29 @@ function getSelectedStopNumber() {
     return stopInput?.dataset.stopNumber?.trim() || stopInput?.value.trim() || '';
 }
 
+// Use only a municipality explicitly supplied by the catalogue. Keep original IDs/names in data.
+function stopDisplayName(stop) {
+    const name = String(stop?.parada?.nombre || '');
+    const municipality = typeof stop?.parada?.municipio === 'string' ? stop.parada.municipio.trim() : '';
+    if (!municipality || normalizeStopSearchText(municipality) === 'valladolid') return name;
+    const normalizedName = normalizeStopSearchText(name);
+    const normalizedMunicipality = normalizeStopSearchText(municipality);
+    if (normalizedName.endsWith(`(${normalizedMunicipality})`)) return name;
+    const prefix = name.slice(0, municipality.length);
+    const rest = name.slice(municipality.length);
+    if (normalizeStopSearchText(prefix) === normalizedMunicipality && /^[\s,:;\-–—]+/.test(rest)) {
+        const localName = rest.replace(/^[\s,:;\-–—]+/, '').trim();
+        if (localName) return `${localName} (${municipality})`;
+    }
+    // Do not append a second copy if the exact locality is already part of the name.
+    const escaped = normalizedMunicipality.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (new RegExp(`(^|[^a-z0-9])${escaped}($|[^a-z0-9])`).test(normalizedName)) return name;
+    return `${name} (${municipality})`;
+}
+
 function setSelectedStop(stop) {
     const stopInput = document.getElementById('stopNumber');
-    stopInput.value = stop.parada.nombre;
+    stopInput.value = stopDisplayName(stop);
     stopInput.dataset.stopNumber = stop.parada.numero;
 }
 
@@ -20,7 +40,8 @@ function clearSelectedStop() {
 }
 
 function getFreshKnownLocation() {
-    return lastKnownLocation && Date.now() - lastLocationTime < 30000
+    const age = Date.now() - lastLocationTime;
+    return lastKnownLocation && age >= 0 && age < 30000
         && Number.isFinite(lastKnownLocation.x) && Number.isFinite(lastKnownLocation.y)
         && Math.abs(lastKnownLocation.x) <= 180 && Math.abs(lastKnownLocation.y) <= 90
         ? lastKnownLocation : null;
@@ -28,8 +49,9 @@ function getFreshKnownLocation() {
 
 function getUserLocation(callback) {
     const now = Date.now();
-    if (lastKnownLocation && (now - lastLocationTime < 30000)) {
-        callback(lastKnownLocation);
+    const knownLocation = getFreshKnownLocation();
+    if (knownLocation) {
+        callback(knownLocation);
         return;
     }
 
@@ -89,6 +111,8 @@ document.getElementById('stopNumber').addEventListener('input', async function()
     // Si hay texto, mostramos las sugerencias de búsqueda
     if (inputText.trim() !== '') {
         const matchingStops = await searchByStopNumber(inputText);
+        if (this.value !== inputText || this.dataset.stopNumber) return;
+        resultsContainer.innerHTML = '';
         displaySearchResults(matchingStops, resultsContainer);
     } else {
         // Si el campo está vacío, volvemos a mostrar las paradas cercanas o el enlace
@@ -184,11 +208,12 @@ function displayStops(stops, container, userLocation = null) {
         resultElement.innerHTML = `
             ${numParadaSpan.outerHTML}
             <div class="stop-info">
-                <span class="stopName">${stop.parada.nombre}</span>
+                <span class="stopName"></span>
                 <span class="stopLines">${lineText}</span>
             </div>
             <span class="distance">(${Math.round(stop.distance)}m)</span>
         `;
+        resultElement.querySelector('.stopName').textContent = stopDisplayName(stop);
         resultElement.classList.add('autocomplete-result');
         resultElement.addEventListener('click', function() {
             setSelectedStop(stop);
@@ -226,7 +251,11 @@ function displaySearchResults(stops, container) {
    
         numParadaSpan.textContent = stop.parada.numero;
    
-        resultElement.innerHTML = `${numParadaSpan.outerHTML} <span class="stopName">${stop.parada.nombre}</span>`;
+        resultElement.appendChild(numParadaSpan);
+        const label = document.createElement('span');
+        label.className = 'stopName';
+        label.textContent = stopDisplayName(stop);
+        resultElement.appendChild(label);
         resultElement.classList.add('autocomplete-result');
         resultElement.addEventListener('click', function() {
             setSelectedStop(stop);
@@ -255,6 +284,11 @@ function normalizeStopSearchText(value) {
         .normalize("NFD")
         .replace(/[\u0300-\u036f]/g, "")
         .toLowerCase()
+        .replace(/\b(?:pza|plz)\b\.?/g, 'plaza')
+        .replace(/\b(?:avda|av)\b\.?/g, 'avenida')
+        .replace(/\bctra\b\.?/g, 'carretera')
+        .replace(/\b(?:pso|paseo)\b\.?/g, 'paseo')
+        .replace(/\bc\s*\//g, 'calle ')
         .replace(/\s+/g, ' ')
         .trim();
 }
@@ -265,36 +299,42 @@ function getStopSearchTokens(value) {
         .filter(token => token && !STOP_SEARCH_IGNORABLE_WORDS.has(token));
 }
 
-// Función para buscar paradas por nombre o número
-async function searchByStopNumber(name) {
+function searchStopCatalogue(stops, name, location = null) {
     const normalizedSearchName = normalizeStopSearchText(name);
     const searchTokens = getStopSearchTokens(name);
-    const busStops = await loadBusStops();
-
-    if (!Array.isArray(busStops) || !normalizedSearchName) {
-        return [];
-    }
-
-    // La coincidencia directa conserva el comportamiento actual para nombres y
-    // números. La coincidencia por palabras permite tolerar espacios extra y
-    // conectores habituales en direcciones como "de" o "la".
-    return busStops.filter(stop => {
-        const normalizedStopName = normalizeStopSearchText(stop?.parada?.nombre);
+    if (!Array.isArray(stops) || !normalizedSearchName) return [];
+    const matches = stops.filter(stop => {
+        const normalizedStopName = normalizeStopSearchText(`${stop?.parada?.nombre || ''} ${stop?.parada?.municipio || ''}`);
         const normalizedStopNumber = normalizeStopSearchText(stop?.parada?.numero);
-
-        if (normalizedStopName.includes(normalizedSearchName)
-            || normalizedStopNumber.includes(normalizedSearchName)) {
-            return true;
-        }
-
-        if (searchTokens.length === 0) {
-            return false;
-        }
-
+        if (normalizedStopName.includes(normalizedSearchName) || normalizedStopNumber.includes(normalizedSearchName)) return true;
+        if (searchTokens.length === 0) return false;
         const stopTokens = new Set(getStopSearchTokens(normalizedStopName));
         return searchTokens.every(token => stopTokens.has(token));
     });
+    const exact = stop => normalizeStopSearchText(stop?.parada?.numero) === normalizedSearchName ? 0 : 1;
+    const distance = stop => Number.isFinite(stop?.ubicacion?.x) && Number.isFinite(stop?.ubicacion?.y)
+        ? calculateDistance(location, stop.ubicacion) : Infinity;
+    // Exact stop ID always wins. Only order other matches by a known, fresh location.
+    return matches.sort((a, b) => exact(a) - exact(b) || (location ? distance(a) - distance(b) : 0));
 }
+
+async function searchByStopNumber(name) {
+    const busStops = await loadBusStops();
+    return searchStopCatalogue(busStops, name, getFreshKnownLocation());
+}
+
+// A background catalogue renewal must update the visible query, not open a stale menu.
+document.addEventListener('vallabus:stops-updated', () => {
+    const input = document.getElementById('stopNumber');
+    const results = document.getElementById('autocompleteResults');
+    if (document.activeElement !== input || input.dataset.stopNumber || !input.value.trim() || results.style.display === 'none') return;
+    const query = input.value;
+    void searchByStopNumber(query).then(matches => {
+        if (document.activeElement !== input || input.dataset.stopNumber || input.value !== query || results.style.display === 'none') return;
+        results.innerHTML = '';
+        displaySearchResults(matches, results);
+    });
+});
 
 // Evento de enfoque para el campo stopNumber
 document.getElementById('stopNumber').addEventListener('focus', function() {

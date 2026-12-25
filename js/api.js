@@ -9,7 +9,7 @@ const fallbackApiEndPoint = 'https://api.vallabus.com';
 // Refresh discovery once after migration; saved favorites remain untouched.
 try {
     if (localStorage.getItem('arroyoDiscoveryVersion') !== '20261003-2') {
-        localStorage.removeItem('busStops');
+        // Keep the previous stop catalogue as offline fallback; its version will force revalidation.
         for (const key of Object.keys(localStorage)) {
             if (/^busSchedule_.*(?:LR:|REGI:)/.test(key)) localStorage.removeItem(key);
         }
@@ -2669,48 +2669,70 @@ function removeAllBusLines() {
     }
 }
 
-// Función para guardar un JSON con todas las paradas
+// Stop catalogue: keep recent data available immediately; coalesce background refreshes.
+const DISCOVERY_CACHE_VERSION = '20261225-metro';
+const DISCOVERY_REFRESH_MS = 15 * 60 * 1000;
+const DISCOVERY_RETRY_MS = 60 * 1000;
 let discoveryPending = null;
-function loadBusStops() {
-    if (!discoveryPending) {
-        discoveryPending = loadBusStopsOnce().finally(() => { discoveryPending = null; });
-    }
+let discoveryLoadedAt = 0;
+let discoveryRetryAt = 0;
+function validDiscoveryCatalogue(data) {
+    return Array.isArray(data) && data.length > 0 && data.every(stop => stop?.parada?.numero != null && typeof stop.parada.nombre === 'string');
+}
+function hydrateDiscoveryCatalogue() {
+    if (busStops.length) return;
+    try {
+        const cached = JSON.parse(localStorage.getItem('busStops') || 'null');
+        if (validDiscoveryCatalogue(cached?.data)) {
+            busStops = cached.data;
+            discoveryLoadedAt = cached.version === DISCOVERY_CACHE_VERSION ? Date.parse(cached.timestamp) || 0 : 0;
+            rememberDiscoveryRoutes(busStops);
+        }
+    } catch (_) { /* invalid local cache: fetch normally */ }
+}
+function refreshDiscoveryCatalogue() {
+    if (discoveryPending) return discoveryPending;
+    if (Date.now() < discoveryRetryAt) return Promise.resolve(busStops.length ? busStops : null);
+    discoveryPending = (async () => {
+        try {
+            // Do not replace current metropolitan data with an older fallback dataset.
+            const response = await fetchApi('/v2/paradas/', false);
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            const data = await response.json();
+            if (!validDiscoveryCatalogue(data)) throw new Error('Catálogo de paradas inválido');
+            busStops = data;
+            discoveryLoadedAt = Date.now();
+            discoveryRetryAt = 0;
+            rememberDiscoveryRoutes(busStops);
+            // Persist data, receipt time and version together. An unsuccessful write cannot mark older data fresh.
+            try {
+                localStorage.setItem('busStops', JSON.stringify({data, timestamp: new Date(discoveryLoadedAt).toISOString(), type: 'busStops', version: DISCOVERY_CACHE_VERSION}));
+            } catch (_) { /* current in-memory catalogue still usable */ }
+            document.dispatchEvent(new CustomEvent('vallabus:stops-updated'));
+            return busStops;
+        } catch (error) {
+            console.error('Error al actualizar catálogo de paradas:', error);
+            discoveryRetryAt = Date.now() + DISCOVERY_RETRY_MS;
+            return busStops.length ? busStops : null;
+        }
+    })().finally(() => { discoveryPending = null; });
     return discoveryPending;
 }
-async function loadBusStopsOnce() {
-    const cacheKey = 'busStops';
-
-    // Usar caché inteligente
-    if (window.cacheManager) {
-        const cachedData = window.cacheManager.get(cacheKey, 'busStops');
-        if (cachedData) {
-            busStops = cachedData;
-            rememberDiscoveryRoutes(busStops);
-            return busStops;
-        }
+function loadBusStops() {
+    hydrateDiscoveryCatalogue();
+    if (busStops.length) {
+        const age = Date.now() - discoveryLoadedAt;
+        if (age < 0 || age >= DISCOVERY_REFRESH_MS) void refreshDiscoveryCatalogue();
+        return Promise.resolve(busStops);
     }
-
-    // Si no hay datos en caché o están desactualizados, realiza una llamada al API
-    try {
-        const url = '/v2/paradas/';
-        const response = await fetchApi(url);
-        if (!response.ok) {
-            throw new Error(`HTTP error! status: ${response.status}`);
-        }
-        const data = await response.json();
-        busStops = data;
-        rememberDiscoveryRoutes(busStops);
-
-        // Guardar datos nuevos en el cache
-        if (window.cacheManager) {
-            window.cacheManager.set(cacheKey, data, 'busStops');
-        }
-        return busStops;
-    } catch (error) {
-        console.error('Error al recuperar y cachear los datos de paradas:', error);
-        return null;
-    }
+    return refreshDiscoveryCatalogue();
 }
+// Start/resume refreshes at most once per freshness window, never once per keystroke.
+document.addEventListener('DOMContentLoaded', () => { void loadBusStops(); }, {once: true});
+document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') void loadBusStops();
+});
+window.addEventListener('focus', () => { void loadBusStops(); });
 
 // Función para guardar un JSON con todas las paradas GBFS
 async function loadBikeStops() {
