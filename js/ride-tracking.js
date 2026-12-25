@@ -1263,6 +1263,7 @@
      * seguir actualizándose en segundo plano.
      */
     function closeTrackingSurface() {
+        closeTripMapSession();
         const mapBox = document.getElementById('mapContainer');
         if (mapBox) {
             mapBox.classList.remove('show', 'ride-tracking-active');

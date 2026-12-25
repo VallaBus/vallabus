@@ -178,15 +178,17 @@ function groupByStops(busLines) {
 
 // Old favorites remain valid even when discovery only lists canonical IDs.
 const stopMetadataPending = new Map();
-async function resolveStopMetadata(stopId) {
+async function resolveStopMetadata(stopId, signal = undefined) {
     if (stopMetadataPending.has(stopId)) return stopMetadataPending.get(stopId);
     const task = (async () => {
         const stops = await loadBusStops();
+        if (signal?.aborted) return null;
         const known = (stops || []).find(stop => stop.parada.numero === stopId);
         if (known) return known;
-        const response = await fetchApi(`/v2/parada/${encodeURIComponent(stopId)}`);
+        const response = await fetchApi(`/v2/parada/${encodeURIComponent(stopId)}`, true, signal);
         if (!response.ok) return null;
         const data = await response.json();
+        if (signal?.aborted) return null;
         rememberStopRoutes(stopId, data.lineas, true);
         const stop = data.parada?.[0];
         if (!stop) return null;
@@ -194,6 +196,7 @@ async function resolveStopMetadata(stopId) {
             ubicacion: { x: stop.longitud, y: stop.latitud },
             lineas: { ordinarias: (data.lineas || []).map(line => line.linea) } };
     })();
+    if (signal) return task;
     stopMetadataPending.set(stopId, task);
     try { return await task; }
     finally { stopMetadataPending.delete(stopId); }
@@ -267,10 +270,10 @@ async function getStopGeo(stopId) {
 }
 
 // Función para obtener las líneas de una parada
-async function getStopLines(stopId) {
+async function getStopLines(stopId, signal = undefined) {
     try {
         // Buscar la parada por su número
-        const stop = await resolveStopMetadata(stopId);
+        const stop = await resolveStopMetadata(stopId, signal);
 
         if (!stop) {
             throw new Error(`No se encontró la parada con el ID: ${stopId}`);
@@ -281,7 +284,7 @@ async function getStopLines(stopId) {
 
         return lines;
     } catch (error) {
-        console.error('Error al obtener datos del JSON:', error);
+        if (!signal?.aborted) console.error('Error al obtener datos del JSON:', error);
         return null;
     }
 }
@@ -2141,13 +2144,14 @@ function openTripMap(busData, paradaData, options = {}) {
     if (typeof window.rideTracking?.setMapContext === 'function') {
         window.rideTracking.setMapContext(mapContext);
     }
-    updateBusMap(busData, paradaData, true);
+    const session = startTripMapSession(mapContext, paradaData);
+    updateBusMap(mapContext, paradaData, true, session);
 
     if (options.pushHistory !== false) {
         const dialogState = {
             dialogType: 'showTripMap'
         };
-        history.pushState(dialogState, `Mostrar mapa`, `#/mapa/${tripId}`);
+        history.pushState(dialogState, `Mostrar mapa`, `#/mapa/${encodeURIComponent(tripId)}`);
         trackCurrentUrl();
     }
 
@@ -2157,7 +2161,7 @@ function openTripMap(busData, paradaData, options = {}) {
         window.globalState.intervalMap = null;
     }
 
-    window.globalState.intervalMap = setInterval(() => updateBusMap(busData, paradaData, false), 5000);
+    window.globalState.intervalMap = setInterval(() => updateBusMap(mapContext, paradaData, false, session), 5000);
 
     // Clonamos el botón para eliminar listeners anteriores y evitar acumulación.
     const oldCloseButton = mapBox.querySelector('.map-close');
@@ -2168,6 +2172,7 @@ function openTripMap(busData, paradaData, options = {}) {
             if (typeof window.rideTracking?.stop === 'function') {
                 window.rideTracking.stop('map-closed', { silent: true });
             }
+            closeTripMapSession();
             mapBox.classList.remove('show');
             if (window.globalState.intervalMap) {
                 clearInterval(window.globalState.intervalMap);

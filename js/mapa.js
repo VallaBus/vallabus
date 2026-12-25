@@ -71,127 +71,164 @@ function crearIconoParadaSeguimiento(lineNumber, route = null) {
 let lat = null;
 let lon = null;
 
-let updateMapPromise = Promise.resolve();
-let latestUpdateId = 0;
+let mapSession = null;
 
-async function updateBusMap(busData, paradaData, centerMap) {
-    const currentUpdateId = ++latestUpdateId;
+function isMapSession(session) {
+    return Boolean(session && mapSession === session && !session.controller.signal.aborted);
+}
 
-    // Cancel any previous update
-    updateMapPromise = updateMapPromise.then(() => { }, () => { });
+function clearTripMap() {
+    myMap.stop();
+    myMap.closePopup();
+    for (const layer of [currentShapesLayer, currentStopsLayer, marcadorAutobus, paradaMarker]) {
+        if (layer) myMap.removeLayer(layer);
+    }
+    directionIcons.forEach(icon => myMap.removeLayer(icon));
+    directionIcons = [];
+    currentShapesLayer = currentStopsLayer = marcadorAutobus = paradaMarker = null;
+    currentShapesTripId = currentTripId = null;
+    lat = lon = null;
+    if (centerControl) {
+        centerControl.getContainer().onclick = null;
+        myMap.removeControl(centerControl);
+        centerControl = null;
+    }
+    const timestamp = document.getElementById('busMapLastUpdate');
+    if (timestamp) timestamp.innerHTML = '';
+}
 
-    updateMapPromise = updateMapPromise.then(async () => {
-        // Check if this is still the latest update
-        if (currentUpdateId !== latestUpdateId) {
-            //console.log('Skipping outdated update');
-            return;
+function closeTripMapSession() {
+    if (!mapSession) return;
+    mapSession.controller.abort();
+    mapSession = null;
+    if (window.globalState?.intervalMap) {
+        clearInterval(window.globalState.intervalMap);
+        window.globalState.intervalMap = null;
+    }
+    clearTripMap();
+}
+
+function validMapPoint(point) {
+    const coordinate = value => {
+        if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+        if (typeof value !== 'string' || !/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(value.trim())) return null;
+        const number = Number(value.trim());
+        return Number.isFinite(number) ? number : null;
+    };
+    const lat = coordinate(point?.latitud);
+    const lon = coordinate(point?.longitud);
+    if (lat === null || lon === null || Math.abs(lat) > 90 || Math.abs(lon) > 180) return null;
+    return {lat, lon};
+}
+
+function validBusMapPosition(position, tripId) {
+    const identifiers = [position?.tripId, position?.trip_id];
+    if (identifiers.some(id => id != null && String(id).trim() !== tripId)) return null;
+    return validMapPoint(position);
+}
+
+function startTripMapSession(busData, paradaData) {
+    closeTripMapSession();
+    const session = {
+        tripId: String(busData.tripId).trim(),
+        routeId: String(busData.routeId || busData.route?.lineaId || busData.route?.routeId || busData.route?.route_id || busData.lineNumber).trim(),
+        stopId: String(paradaData?.numero ?? busData.stopNumber ?? '').trim(),
+        controller: new AbortController()
+    };
+    mapSession = session;
+    myMap.invalidateSize();
+    const boarding = validMapPoint(paradaData);
+    if (boarding) {
+        actualizarParada({...paradaData, latitud: boarding.lat, longitud: boarding.lon}, busData.lineNumber, busData.route);
+        myMap.setView([boarding.lat, boarding.lon], myMap.getZoom(), { animate: false });
+    }
+    return session;
+}
+
+function ensureMapTiles() {
+    // Si el html es dark-mode, usamos la capa de mapa oscura
+    let savedTheme;
+    if (document.documentElement.classList.contains('dark-mode')) {
+        savedTheme = 'dark';
+    }
+
+    // Añadimos la nueva capa de mapa basada en el tema si no existe o ha cambiado
+    if (savedTheme === "dark") {
+        if (!currentTileLayer || currentTileLayer._url.indexOf('thunderforest') !== -1) {
+            if (currentTileLayer) myMap.removeLayer(currentTileLayer);
+            currentTileLayer = L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}' + (L.Browser.retina ? '@2x.png' : '.png') + '?key=cb1_2fkf_1_f8d9bbe64162f71f25c06f64', {
+                attribution: '&copy; <a href="http://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; <a href="https://carto.com/attributions">CARTO</a>',
+                subdomains: 'abcd',
+                maxZoom: 20,
+                minZoom: 0
+            }).addTo(myMap);
         }
+    } else {
+        if (!currentTileLayer || currentTileLayer._url.indexOf('cartocdn') !== -1) {
+            if (currentTileLayer) myMap.removeLayer(currentTileLayer);
+            currentTileLayer = L.tileLayer('https://{s}.tile.thunderforest.com/atlas/{z}/{x}/{y}.png?apikey=a1eb584c78ab43ddafe0831ad04566ae', {
+                maxZoom: 19,
+                attribution: '&copy; <a href="http://www.openstreetmap.org/copyright">OpenStreetMap</a> © <a href="http://thunderforest.com/">Thunderforest</a>',
+                subdomains: 'abc'
+            }).addTo(myMap);
+        }
+    }
+}
 
+function clearBusPosition() {
+    if (marcadorAutobus) myMap.removeLayer(marcadorAutobus);
+    marcadorAutobus = null;
+    lat = lon = null;
+    if (centerControl) {
+        centerControl.getContainer().onclick = null;
+        myMap.removeControl(centerControl);
+        centerControl = null;
+    }
+    actualizarSinPosicion();
+}
+
+async function updateBusMap(busData, paradaData, centerMap, session = mapSession) {
+    if (!isMapSession(session) || session.refresh) return;
+    ensureMapTiles();
+    // Geometry does not depend on the availability of live positions.
+    if (!session.shapesLoading && currentShapesTripId !== session.tripId) {
+        session.shapesLoading = addRouteShapesToMap(session.tripId, busData.lineNumber, busData.route, session)
+            .finally(() => { session.shapesLoading = null; });
+    }
+    if (!session.stopsLoading && currentTripId !== session.tripId) {
+        session.stopsLoading = addStopsToMap(session.tripId, busData.lineNumber, session)
+            .finally(() => { session.stopsLoading = null; });
+    }
+    session.refresh = (async () => {
         try {
-            // Si el html es dark-mode, usamos la capa de mapa oscura
-            let savedTheme;
-            if (document.documentElement.classList.contains('dark-mode')) {
-                savedTheme = 'dark';
-            }
-
-            // Añadimos la nueva capa de mapa basada en el tema si no existe o ha cambiado
-            if (savedTheme === "dark") {
-                if (!currentTileLayer || currentTileLayer._url.indexOf('thunderforest') !== -1) {
-                    if (currentTileLayer) myMap.removeLayer(currentTileLayer);
-                    currentTileLayer = L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}' + (L.Browser.retina ? '@2x.png' : '.png') + '?key=cb1_2fkf_1_f8d9bbe64162f71f25c06f64', {
-                        attribution: '&copy; <a href="http://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; <a href="https://carto.com/attributions">CARTO</a>',
-                        subdomains: 'abcd',
-                        maxZoom: 20,
-                        minZoom: 0
-                    }).addTo(myMap);
-                }
-            } else {
-                if (!currentTileLayer || currentTileLayer._url.indexOf('cartocdn') !== -1) {
-                    if (currentTileLayer) myMap.removeLayer(currentTileLayer);
-                    currentTileLayer = L.tileLayer('https://{s}.tile.thunderforest.com/atlas/{z}/{x}/{y}.png?apikey=a1eb584c78ab43ddafe0831ad04566ae', {
-                        maxZoom: 19,
-                        attribution: '&copy; <a href="http://www.openstreetmap.org/copyright">OpenStreetMap</a> © <a href="http://thunderforest.com/">Thunderforest</a>',
-                        subdomains: 'abc'
-                    }).addTo(myMap);
-                }
-            }
-
-            if (!paradaData || !paradaData.latitud || !paradaData.longitud) {
-                console.error('Datos de la parada no disponibles o inválidos');
+            const response = await fetchApi('/v2/busPosition/' + encodeURIComponent(session.tripId), true, session.controller.signal);
+            if (!isMapSession(session)) return;
+            const data = await response.json();
+            if (!isMapSession(session)) return;
+            const position = data?.[0];
+            const point = validBusMapPosition(position, session.tripId);
+            if (!response.ok || !point) {
+                clearBusPosition();
+                window.rideTracking?.onBusPosition?.(null, busData);
                 return;
             }
-
-            if (!busData || !busData.tripId || !busData.lineNumber) {
-                console.error('Datos del bus no disponibles o inválidos');
-                return;
-            }
-
-            try {
-                const response = await fetchApi(`/v2/busPosition/${busData.tripId}`);
-                // Si no hay datos de ubicación, los dejamos como null
-                if (!response.ok) {
-                    console.log('Error al consultar el API de ubicación');
-                    actualizarSinPosicion();
-                    if (typeof window.rideTracking?.onBusPosition === 'function') {
-                        window.rideTracking.onBusPosition(null, busData);
-                    }
-                }
-                else {
-                    const data = await response.json();
-
-                    if (!data || !data.length || !data[0].latitud || !data[0].longitud) {
-                        // Si no hay datos simplemente centramos el mapa en la parada
-                        if (centerMap && !document.getElementById('mapContainer')?.classList.contains('ride-tracking-active')) {
-                            myMap.panTo([paradaData.latitud, paradaData.longitud]);
-                        }
-                        actualizarSinPosicion();
-                        if (marcadorAutobus) {
-                            marcadorAutobus.remove();
-                            marcadorAutobus = null;
-                        }
-                        if (typeof window.rideTracking?.onBusPosition === 'function') {
-                            window.rideTracking.onBusPosition(null, busData);
-                        }
-                    }
-                    else {
-                        // Si tenemos datos de ubicación los guardamos y mostramos
-                        lat = parseFloat(data[0].latitud);
-                        lon = parseFloat(data[0].longitud);
-                        actualizarBus(lat, lon, busData);
-                        if (typeof window.rideTracking?.onBusPosition === 'function') {
-                            window.rideTracking.onBusPosition(data[0], busData);
-                        }
-                        actualizarControlCentro(myMap, lat, lon);
-                        actualizarUltimaActualizacion(data[0].timestamp);
-                        if (centerMap && !document.getElementById('mapContainer')?.classList.contains('ride-tracking-active')) {
-                            myMap.panTo([lat, lon], { animate: true, duration: 1 });
-                        }
-                    }
-
-                }
-                // La posición puede no estar disponible todavía, pero la
-                // geometría y las paradas del viaje sí deben mostrarse.
-                actualizarParada(paradaData, busData.lineNumber, busData.route);
-                addRouteShapesToMap(busData.tripId, busData.lineNumber, busData.route);
-                addStopsToMap(busData.tripId, busData.lineNumber);
-            } catch (error) {
-                console.error('Error al actualizar el mapa de buses:', error.message);
-                actualizarSinPosicion();
-                if (typeof window.rideTracking?.onBusPosition === 'function') {
-                    window.rideTracking.onBusPosition(null, busData);
-                }
+            lat = point.lat;
+            lon = point.lon;
+            actualizarBus(lat, lon, busData);
+            window.rideTracking?.onBusPosition?.(position, busData);
+            if (!isMapSession(session)) return;
+            actualizarControlCentro(myMap, lat, lon);
+            actualizarUltimaActualizacion(position.timestamp);
+            if (centerMap && !document.getElementById('mapContainer')?.classList.contains('ride-tracking-active')) {
+                myMap.panTo([lat, lon], { animate: true, duration: 1 });
             }
         } catch (error) {
-            console.error('Error al actualizar el mapa de buses:', error.message);
-            actualizarSinPosicion();
-            if (typeof window.rideTracking?.onBusPosition === 'function') {
-                window.rideTracking.onBusPosition(null, busData);
-            }
+            if (!isMapSession(session)) return;
+            clearBusPosition();
+            window.rideTracking?.onBusPosition?.(null, busData);
         }
-    });
-
-    // Wait for the update to complete
-    await updateMapPromise;
+    })();
+    try { await session.refresh; } finally { session.refresh = null; }
 }
 
 function actualizarControlCentro(map, lat, lon) {
@@ -403,26 +440,29 @@ function drawDirectionIndicators(mapName, routeCoordinates, className, route = n
 let currentShapesLayer = null;
 let currentShapesTripId = null;
 // Route shapes de un trip_id al mapa
-async function addRouteShapesToMap(tripId, lineNumber, route = null) {
+async function addRouteShapesToMap(tripId, lineNumber, route = null, session) {
     try {
         // Si el tripId no ha cambiado, no hacemos nada
         if (tripId === currentShapesTripId) {
             return;
         }
 
-        const shapesResponse = await fetchApi(`/v2/geojson/${tripId}`);
+        const shapesResponse = await fetchApi('/v2/geojson/' + encodeURIComponent(tripId), true, session.controller.signal);
+        if (!isMapSession(session)) return;
         if (!shapesResponse.ok) {
             throw new Error('Failed to fetch route shapes');
         }
         const shapesData = await shapesResponse.json();
+        if (!isMapSession(session)) return;
+        const geometry = shapesData?.features?.[0]?.geometry;
+        if (!geometry || !['LineString', 'MultiLineString'].includes(geometry.type)
+            || !Array.isArray(geometry.coordinates) || !geometry.coordinates.length) return;
 
         // Remove the existing shapes layer if it exists
         if (currentShapesLayer) {
             myMap.removeLayer(currentShapesLayer);
         }
 
-        // Actualizar el tripId actual para las shapes
-        currentShapesTripId = tripId;
 
         // Add the new GeoJSON to the map with a custom class
         currentShapesLayer = L.geoJSON(shapesData, {
@@ -457,17 +497,19 @@ async function addRouteShapesToMap(tripId, lineNumber, route = null) {
         const className = `linea-${String(lineNumber).replace(/[^a-zA-Z0-9_-]/g, '')}`;
         // Pintamos los indicadores de dirección
         drawDirectionIndicators(myMap, routeCoordinates, className, route);
+        currentShapesTripId = tripId;
     } catch (error) {
-        console.error('Error adding route shapes to the map:', error.message);
+        if (isMapSession(session)) console.error('Error adding route shapes to the map:', error.message);
     }
 }
 
 // Preparar los datos asíncronos antes de agregar las capas al mapa
-async function prepareBusLines(stopsData) {
+async function prepareBusLines(stopsData, session) {
     let busLinesPromises = stopsData.features.map(async (stop) => {
         // El GeoJSON antiguo usaba stop_code; el GTFS nuevo publica stop_id.
         let stopCode = stop.properties.stop_code || stop.properties.stop_id;
-        let lines = await getStopLines(stopCode);
+        if (!isMapSession(session)) return { stopCode, lines: null };
+        let lines = await getStopLines(stopCode, session.controller.signal);
         return { stopCode, lines };
     });
 
@@ -485,24 +527,26 @@ let currentStopsLayer = null;
 let currentTripId = null;
 
 // Función para añadir paradas de un trip_id al mapa
-async function addStopsToMap(tripId, lineNumber) {
+async function addStopsToMap(tripId, lineNumber, session) {
     try {
         // Only update stops if the tripId has changed
         if (tripId !== currentTripId) {
-            const stopsResponse = await fetchApi(`/v2/geojson/paradas/${tripId}`);
+            const stopsResponse = await fetchApi('/v2/geojson/paradas/' + encodeURIComponent(tripId), true, session.controller.signal);
+            if (!isMapSession(session)) return;
             if (!stopsResponse.ok) {
                 throw new Error('Failed to fetch stops');
             }
             const stopsData = await stopsResponse.json();
+            if (!isMapSession(session) || !Array.isArray(stopsData?.features)) return;
 
             // Obtain the list of suppressed stops
-            const suppressedStops = await fetchSuppressedStops();
+            const suppressedStops = await fetchSuppressedStops(session.controller.signal);
+            if (!isMapSession(session)) return;
 
-            // Update the current tripId
-            currentTripId = tripId;
 
             // Obtain active lines for each stop
-            let busLines = await prepareBusLines(stopsData);
+            let busLines = await prepareBusLines(stopsData, session);
+            if (!isMapSession(session)) return;
 
             // Remove the existing stops layer if it exists
             if (currentStopsLayer) {
@@ -555,12 +599,13 @@ async function addStopsToMap(tripId, lineNumber) {
                     return L.marker(latlng, { icon: busStopIcon }).bindPopup(popupContent);
                 }
             }).addTo(myMap);
+            currentTripId = tripId;
             //console.log('Nuevas paradas añadidas al mapa');
         } else {
             //console.log('No se actualizan las paradas, mismo tripId');
         }
     } catch (error) {
-        console.error('Error adding stops to the map:', error.message);
+        if (isMapSession(session)) console.error('Error adding stops to the map:', error.message);
     }
 }
 

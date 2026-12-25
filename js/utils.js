@@ -1477,6 +1477,7 @@ function closeAllDialogs(ids) {
             }
         }
     });
+    closeTripMapSession();
     const mapBox = document.getElementById('mapContainer');
     if (mapBox) {
         mapBox.classList.remove('show');
