@@ -1318,10 +1318,15 @@ async function runBusRefresh({lines, fixed}, generation, controller) {
             }
             jobs.push({line, card});
         });
-        if (!stop.querySelector('.remove-stop')) createRemoveStopButton(id, stop);
-        const more = stop.querySelector('.mostrar-horarios');
-        if (more) stop.appendChild(more);
-        else createMostrarHorarios(id, stop, document.getElementById('horarios-box'));
+        // An appended line can land behind the existing footer. Keep both
+        // original buttons at the end, in their float-compatible order.
+        const remove = stop.querySelector(':scope > .remove-stop') || createRemoveStopButton(id, stop);
+        let more = stop.querySelector(':scope > .mostrar-horarios');
+        if (!more) {
+            createMostrarHorarios(id, stop, document.getElementById('horarios-box'));
+            more = stop.querySelector(':scope > .mostrar-horarios');
+        } else if (more !== stop.lastElementChild) stop.appendChild(more);
+        if (remove.nextElementSibling !== more) stop.insertBefore(remove, more);
     }
     if (!jobs.length) return;
     // Auxiliary data never gates the first arrival.
