@@ -25,7 +25,7 @@ test('optional authoritative municipality aids search without guessing',()=>{
 });
 test('cached catalogue is immediate and one coalesced revalidate, failure retains stale list',async()=>{
     let now=Date.now(),calls=0,resolveFetch; const cached={data:[urban],timestamp:new Date(now-20*60*1000).toISOString()};
-    const c=vm.createContext({Date:class extends Date {static now(){return now}},localStorage:{getItem:k=>JSON.stringify(cached),setItem:()=>{}},rememberDiscoveryRoutes:()=>{},console:{error:()=>{}},document:{addEventListener:()=>{},dispatchEvent:()=>{}},CustomEvent:function(){},window:{addEventListener:()=>{},cacheManager:{set:()=>{}}},fetchApi:()=>{calls++;return new Promise(r=>resolveFetch=r)}});
+    const c=vm.createContext({Date:class extends Date {static now(){return now}},localStorage:{getItem:k=>JSON.stringify(cached),setItem:()=>{}},rememberDiscoveryRoutes:()=>{},console:{error:()=>{}},document:{addEventListener:()=>{},dispatchEvent:()=>{}},CustomEvent:function(){},window:{addEventListener:()=>{},cacheManager:{set:()=>{}}},apiEndPoint:'https://primary.test',boundedFetch:()=>{calls++;return new Promise(r=>resolveFetch=r)}});
     const a=read('api.js');vm.runInContext('let busStops=[];\n'+a.slice(a.indexOf('const DISCOVERY_CACHE_VERSION'),a.indexOf('// Función para guardar un JSON con todas las paradas GBFS')),c);
     assert.deepEqual(codes(await c.loadBusStops()),['813']);
     assert.deepEqual(codes(await c.loadBusStops()),['813']); assert.equal(calls,1);
@@ -49,10 +49,10 @@ test('fresh-looking pre-version cache survives initial primary outage and forces
     let now=Date.now(),calls=[],resolveFetch;
     let stored=JSON.stringify({data:[urban],timestamp:new Date(now).toISOString(),type:'busStops'});
     const original=stored;
-    const c=vm.createContext({Date:class extends Date{static now(){return now}},localStorage:{getItem:()=>stored,setItem:(key,value)=>{stored=value}},rememberDiscoveryRoutes:()=>{},console:{error:()=>{}},document:{addEventListener:()=>{},dispatchEvent:()=>{}},CustomEvent:function(){},window:{addEventListener:()=>{}},fetchApi:(...args)=>{calls.push(args);return new Promise(r=>resolveFetch=r)}});
+    const c=vm.createContext({Date:class extends Date{static now(){return now}},localStorage:{getItem:()=>stored,setItem:(key,value)=>{stored=value}},rememberDiscoveryRoutes:()=>{},console:{error:()=>{}},document:{addEventListener:()=>{},dispatchEvent:()=>{}},CustomEvent:function(){},window:{addEventListener:()=>{}},apiEndPoint:'https://primary.test',boundedFetch:(...args)=>{calls.push(args);return new Promise(r=>resolveFetch=r)}});
     const a=read('api.js');vm.runInContext('let busStops=[];\n'+a.slice(a.indexOf('const DISCOVERY_CACHE_VERSION'),a.indexOf('// Función para guardar un JSON con todas las paradas GBFS')),c);
     assert.deepEqual(codes(await c.loadBusStops()),['813']);
-    assert.deepEqual(codes(await c.loadBusStops()),['813']);assert.deepEqual(calls,[['/v2/paradas/',false]]);
+    assert.deepEqual(codes(await c.loadBusStops()),['813']);assert.equal(calls.length,1);assert.equal(calls[0][0],'https://primary.test/v2/paradas/');assert.equal(calls[0][3].cache,'no-cache');
     resolveFetch({ok:false,status:503});await vm.runInContext('discoveryPending',c);
     assert.equal(stored,original);assert.deepEqual(codes(await c.loadBusStops()),['813']);assert.equal(calls.length,1);
     now+=61000;
@@ -68,4 +68,13 @@ test('known position is ignored after clock reversal or expiry',()=>{
     vm.runInContext('let lastKnownLocation={x:-4.7,y:41.6};let lastLocationTime=100000;\n'+script.slice(script.indexOf('function getFreshKnownLocation'),script.indexOf('function getUserLocation')),c);
     assert.equal(c.getFreshKnownLocation().x,-4.7); now=99999; assert.equal(c.getFreshKnownLocation(),null);
     now=130000; assert.equal(c.getFreshKnownLocation(),null);
+});
+
+test('only primary catalogue opts into HTTP revalidation, bounded fetch preserves ordinary defaults',async()=>{
+ const api=read('api.js');let calls=[];
+ const c=vm.createContext({AbortController,setTimeout,clearTimeout,fetch:async(url,options)=>{calls.push({url,options});return {ok:true,status:200,json:async()=>[]}}});
+ vm.runInContext(api.slice(api.indexOf('async function boundedFetch('),api.indexOf('// Function to handle API calls')),c);
+ await (await c.boundedFetch('https://primary.test/v2/paradas/',undefined,4500,{cache:'no-cache'})).json();
+ await (await c.boundedFetch('https://primary.test/v2/parada/634')).json();
+ assert.equal(calls[0].options.cache,'no-cache');assert.equal(calls[1].options.cache,undefined);
 });

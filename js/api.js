@@ -27,8 +27,8 @@ function canUseFallback(url) {
 }
 
 // Keep the timeout active through response body consumption.
-async function boundedFetch(url, parentSignal, timeoutMs = 4500) {
-    if (typeof AbortController === 'undefined') return fetch(url);
+async function boundedFetch(url, parentSignal, timeoutMs = 4500, options = {}) {
+    if (typeof AbortController === 'undefined') return fetch(url, options);
     const controller = new AbortController();
     const abort = () => controller.abort();
     if (parentSignal?.aborted) abort();
@@ -39,7 +39,7 @@ async function boundedFetch(url, parentSignal, timeoutMs = 4500) {
         parentSignal?.removeEventListener('abort', abort);
     };
     try {
-        const response = await fetch(url, {signal:controller.signal});
+        const response = await fetch(url, {...options,signal:controller.signal});
         if (!response.ok) cleanup();
         return {
             ok:response.ok, status:response.status, statusText:response.statusText,
@@ -2995,7 +2995,9 @@ function refreshDiscoveryCatalogue() {
     discoveryPending = (async () => {
         try {
             // Do not replace current metropolitan data with an older fallback dataset.
-            const response = await fetchApi('/v2/paradas/', false);
+            // Revalidate the primary HTTP cache too; the server/CDN may have
+            // a longer max-age than the app's discovery freshness window.
+            const response = await boundedFetch(apiEndPoint + '/v2/paradas/', undefined, 4500, {cache:'no-cache'});
             if (!response.ok) throw new Error(`HTTP ${response.status}`);
             const data = await response.json();
             if (!validDiscoveryCatalogue(data)) throw new Error('Catálogo de paradas inválido');
