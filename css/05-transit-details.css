@@ -431,3 +431,22 @@
 .dark-mode .close-tip {
     color: hsl(168.8, 23.2%, 93%);
 }
+
+/* Refresh feedback occupies no space in the arrival row. */
+.line-info.refresh-pending::after,
+.line-info.refresh-stale::after {
+    content: '.';
+    position: absolute;
+    top: 2px;
+    right: 4px;
+    width: 14px;
+    font-size: 11px;
+    line-height: 1;
+    color: #777;
+    pointer-events: none;
+    animation: dots 1.5s steps(4, end) infinite;
+}
+.line-info.refresh-stale::after { content: '...'; animation: none; }
+@media (prefers-reduced-motion: reduce) {
+    .line-info.refresh-pending::after { content: '...'; animation: none; }
+}

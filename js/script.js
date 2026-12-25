@@ -44,7 +44,9 @@ function main() {
     // HOTFIX iOS: Ejecuta updateBusList 1 segundo después de abrir la página en iOS porque los recursos localstorage no está disponibles inmediatamente en iOS 17.4 :-( 
     if (isIOS()) {
         showIosInstallButton();
-        setTimeout(() => updateBusList(true), 1000);
+        setTimeout(() => {
+            if (!hasStops && JSON.parse(localStorage.getItem('busLines') || '[]').length) updateBusList(true);
+        }, 1000);
     }
 
     // Aviso de instalación para visitas marcadas desde una web externa.
@@ -106,19 +108,39 @@ function main() {
 
 // Configurar manejadores de visibilidad para recargar datos al volver
 function setupVisibilityHandlers() {
+    let lastResume = 0;
+    let wasPaused = false;
+    function resume() {
+        if (document.visibilityState === 'hidden') return;
+        const now = Date.now();
+        if (now - lastResume < 150) return;
+        lastResume = now;
+        document.querySelectorAll('.line-info').forEach(markArrivalFreshness);
+        updateBusList(true);
+        if (!refreshPaused) iniciarIntervalo(() => updateBusList(false));
+    }
     document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'visible') {
-            // Al volver a ser visible, siempre mostrar estado de carga
-            // porque los datos pueden estar obsoletos
-            updateBusList(true);
-            // NO verificar status aquí para evitar falsos positivos por problemas de conectividad temporal
+        if (document.visibilityState === 'hidden') {
+            lastResume = 0;
+            wasPaused = refreshPaused;
+            pausarIntervalo();
+            cancelBusRefresh();
+        } else {
+            // Resume the cadence after a hidden interval.
+            if (!wasPaused) iniciarIntervalo(() => updateBusList(false));
+            resume();
         }
     });
-
-    // También detectar cuando la ventana vuelve a tener foco
+    let wasBlurred = false;
+    window.addEventListener('blur', () => { wasBlurred = true; });
     window.addEventListener('focus', () => {
-        updateBusList(true);
-        // NO verificar status aquí para evitar falsos positivos por problemas de conectividad temporal
+        if (!wasBlurred) return;
+        wasBlurred = false;
+        resume();
+    });
+    window.addEventListener('pageshow', event => {
+        // Initial navigation already starts a refresh in main().
+        if (event.persisted) resume();
     });
 }
 

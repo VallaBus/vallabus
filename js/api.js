@@ -26,14 +26,37 @@ function canUseFallback(url) {
         !/^\/v2\/busPosition\/(?:LR:)?(?:A\d+|R\d+|B\d+|V1[IV])(?:$|[/?])/i.test(decoded);
 }
 
-// Function to handle API calls with fallback logic
-async function fetchApi(url, allowFallback = true) {
+// Keep the timeout active through response body consumption.
+async function boundedFetch(url, parentSignal, timeoutMs = 4500) {
+    if (typeof AbortController === 'undefined') return fetch(url);
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    if (parentSignal?.aborted) abort();
+    else parentSignal?.addEventListener('abort', abort, {once:true});
+    const timer = setTimeout(abort, timeoutMs);
+    const cleanup = () => {
+        clearTimeout(timer);
+        parentSignal?.removeEventListener('abort', abort);
+    };
     try {
-        const response = await fetch(apiEndPoint + url);
+        const response = await fetch(url, {signal:controller.signal});
+        if (!response.ok) cleanup();
+        return {
+            ok:response.ok, status:response.status, statusText:response.statusText,
+            json:async () => { try { return await response.json(); } finally { cleanup(); } },
+            text:async () => { try { return await response.text(); } finally { cleanup(); } }
+        };
+    } catch (error) { cleanup(); throw error; }
+}
+
+// Function to handle API calls with fallback logic
+async function fetchApi(url, allowFallback = true, signal = undefined, timeoutMs = 4500) {
+    try {
+        const response = await boundedFetch(apiEndPoint + url, signal, timeoutMs);
         // If the primary API fails, switch to fallback API
         if (!response.ok) {
-            if (allowFallback && fallbackApiEndPoint && canUseFallback(url)) {
-                return fetchApiFromFallback(fallbackApiEndPoint + url);
+            if (!signal?.aborted && allowFallback && fallbackApiEndPoint && canUseFallback(url)) {
+                return fetchApiFromFallback(fallbackApiEndPoint + url, signal, timeoutMs);
             } else {
                 throw new Error('Both primary and fallback APIs are down');
             }
@@ -42,8 +65,8 @@ async function fetchApi(url, allowFallback = true) {
         return response;
     } catch (error) {
         // If primary API fails, switch to fallback API
-        if (allowFallback && fallbackApiEndPoint && canUseFallback(url)) {
-            return fetchApiFromFallback(fallbackApiEndPoint + url);
+        if (!signal?.aborted && allowFallback && fallbackApiEndPoint && canUseFallback(url)) {
+            return fetchApiFromFallback(fallbackApiEndPoint + url, signal, timeoutMs);
         } else {
             throw new Error('Both primary and fallback APIs are down');
         }
@@ -51,17 +74,17 @@ async function fetchApi(url, allowFallback = true) {
 }
 
 // Explicit favorites must be resolved on the primary API and verified by ID.
-async function fetchRouteSchedule(stopNumber, lineNumber, date = null, routeId = null) {
+async function fetchRouteSchedule(stopNumber, lineNumber, date = null, routeId = null, signal = undefined) {
     const urlFor = selector => '/v2/parada/' + encodeURIComponent(stopNumber)
         + (selector ? '/' + encodeURIComponent(selector) : '')
         + (date ? '/' + encodeURIComponent(date) : '');
     if (!routeId) {
-        const response = await fetchApi(urlFor(lineNumber));
+        const response = await fetchApi(urlFor(lineNumber), true, signal);
         return response.json();
     }
 
     async function request(selector) {
-        const response = await fetch(apiEndPoint + urlFor(selector));
+        const response = await boundedFetch(apiEndPoint + urlFor(selector), signal);
         if (response.status === 400 || response.status === 404) return null;
         if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
         const data = await response.json();
@@ -77,9 +100,9 @@ async function fetchRouteSchedule(stopNumber, lineNumber, date = null, routeId =
 }
 
 // Function to handle API calls from fallback API
-async function fetchApiFromFallback(url) {
+async function fetchApiFromFallback(url, signal = undefined, timeoutMs = 4500) {
     try {
-        const response = await fetch(url);
+        const response = await boundedFetch(url, signal, timeoutMs);
         // Verificar si la respuesta del fallback API es correcta
         if (!response.ok) {
             console.error('Error fetching data from fallback API:', response.statusText);
@@ -97,7 +120,7 @@ async function fetchApiFromFallback(url) {
 
 async function fetchApiStatus() {
     try {
-        const response = await fetchApi('/status/');
+        const response = await fetchApi('/status/', true, undefined, 20000);
         if (!response.ok) {
             throw new Error('Error al obtener el estado del API');
         }
@@ -263,9 +286,9 @@ async function getStopLines(stopId) {
     }
 }
 // Obtener ocupación de un vehículo
-async function fetchBusInfo(tripId) {
+async function fetchBusInfo(tripId, signal = undefined) {
     try {
-        const response = await fetchApi(`/v2/busPosition/${tripId}`);
+        const response = await fetchApi(`/v2/busPosition/${tripId}`, true, signal);
         // Si no hay datos los dejamos como null
         if (!response.ok) {
             console.log('Error al consultar el API');
@@ -296,7 +319,7 @@ async function fetchBusInfo(tripId) {
 }
 
 // Obtener todas los avisos y alertas
-async function fetchAllBusAlerts() {
+async function fetchAllBusAlerts(signal = undefined) {
     const cacheKey = 'allBusAlerts';
 
     // Intentar obtener del caché
@@ -308,7 +331,7 @@ async function fetchAllBusAlerts() {
     }
 
     try {
-        const response = await fetchApi('/alertas/');
+        const response = await fetchApi('/alertas/', true, signal);
 
         if (!response.ok) {
             // Si la respuesta no es exitosa, devuelve un array vacío
@@ -386,7 +409,7 @@ function filterAlertsByStop(alerts, stopNumber) {
 }
 
 // Obtener el listado de paradas suprimidas
-async function fetchSuppressedStops() {
+async function fetchSuppressedStops(signal = undefined) {
     const cacheKey = 'suppressedStops';
 
     // Intentar obtener del caché
@@ -398,7 +421,7 @@ async function fetchSuppressedStops() {
     }
 
     try {
-        const response = await fetchApi('/paradas/suprimidas/');
+        const response = await fetchApi('/paradas/suprimidas/', true, signal);
 
         if (!response.ok) {
             // Si la respuesta no es exitosa, devuelve un array vacío
@@ -431,7 +454,19 @@ async function fetchSuppressedStops() {
 // Consultamos en el api los horarios programados
 // Podemos perdirselos de sólo una parada
 // O podemos especificar también línea y fecha
-async function fetchScheduledBuses(stopNumber, lineNumber, date, routeId = null) {
+async function fetchScheduledBuses(stopNumber, lineNumber, date, routeId = null, signal = undefined) {
+    const pending = signal ? (datedSchedulePending.get(signal) || new Map()) : unscopedSchedulePending;
+    if (signal && !datedSchedulePending.has(signal)) datedSchedulePending.set(signal, pending);
+    const key = JSON.stringify([stopNumber, lineNumber, date, routeId]);
+    if (pending.has(key)) return pending.get(key);
+    const task = fetchScheduledBusesOnce(stopNumber, lineNumber, date, routeId, signal)
+        .finally(() => pending.delete(key));
+    pending.set(key, task);
+    return task;
+}
+const datedSchedulePending = new WeakMap();
+const unscopedSchedulePending = new Map();
+async function fetchScheduledBusesOnce(stopNumber, lineNumber, date, routeId = null, signal = undefined) {
 
     const baseCacheKey = `busSchedule_${stopNumber}`;
     let cacheKey = routeId
@@ -443,17 +478,21 @@ async function fetchScheduledBuses(stopNumber, lineNumber, date, routeId = null)
     if (window.cacheManager) {
         const cachedData = window.cacheManager.get(cacheKey, 'busSchedule');
         if (cachedData && (!routeId || selectRouteRows(cachedData, lineNumber, routeId).length)) {
-            return routeId ? {...cachedData, lineas: selectRouteRows(cachedData, lineNumber, routeId)} : cachedData;
+            const timetable = {...cachedData, lineas: (cachedData.lineas || []).map(row => ({...row, realtime: []}))};
+            return routeId ? {...timetable, lineas: selectRouteRows(timetable, lineNumber, routeId)} : timetable;
         }
     }
 
     try {
-        const data = await fetchRouteSchedule(stopNumber, lineNumber, date, routeId);
+        const data = await fetchRouteSchedule(stopNumber, lineNumber, date, routeId, signal);
+        if (signal?.aborted) return null;
         rememberStopRoutes(stopNumber, data.lineas, !lineNumber && !routeId);
 
         // Almacena los nuevos datos en el caché
         if (window.cacheManager && (!routeId || data.lineas.length)) {
-            window.cacheManager.set(cacheKey, data, 'busSchedule');
+            // Persist only the timetable. Live observations must never acquire a new age.
+            const timetable = {...data, lineas: data.lineas.map(row => ({...row, realtime: []}))};
+            window.cacheManager.set(cacheKey, timetable, 'busSchedule');
         }
         return data;
     } catch (error) {
@@ -1109,254 +1148,317 @@ function saveBusLines(busLines) {
  * 
  * @throws {Error} Si no se puede recuperar las paradas o líneas desde Localstorage.
  */
-async function updateBusList(isInitialLoad = false) {
-    const legend = document.getElementById('legend');
-
-    // Recuperamos las paradas y líneas guardadas previamente en Localstorage
-    const busLines = JSON.parse(localStorage.getItem('busLines') || '[]');
-    removeAlertsForUnfollowedLines(busLines);
-    if (busLines.length > 0) {
-        legend.style.display = 'block';
-    } else {
-        legend.style.display = 'none';
-    }
-
-    const stops = groupByStops(busLines);
-
-    // No mostramos el botón de borrar todas si no hay lineas añadidas
-    let removeAllButton = document.getElementById('removeAllButton');
-    removeAllButton.style.display = busLines.length > 0 ? 'flex' : 'none';
-
-    // OPTIMIZACIÓN: Recuperar alertas y paradas suprimidas en paralelo
-    const [allAlerts, suppressedStops] = await Promise.all([
-        fetchAllBusAlerts(),
-        fetchSuppressedStops()
-    ]);
-
-    // Verificar si hay alertas globales y mostrar el banner si es necesario
-    const globalAlerts = filterBusAlerts(allAlerts, null);
-    displayGlobalAlertsBanner(globalAlerts);
-
-    let horariosBox = document.getElementById('horarios-box');
-    let busList = document.getElementById('busList');
-
-    // Elementos para listar las paradas en el sidebar
-    const sidebarStops = document.getElementById('sidebar-stops');
-    // Limpiamos contenido por defecto por si hemos borrado las paradas
-    sidebarStops.innerHTML = '';
-    let stopsListHTML = '';
-
-    // Obtén la lista de paradas "Fijas" del almacenamiento local
-    let fixedStops = localStorage.getItem('fixedStops') ? JSON.parse(localStorage.getItem('fixedStops')) : [];
-
-    // Ordena las paradas: primero las fijadas (con las más recientes arriba), luego el resto
-    let sortedStops = Object.keys(stops).sort((a, b) => {
-        const aFixed = fixedStops.includes(a);
-        const bFixed = fixedStops.includes(b);
-
-        if (aFixed && bFixed) {
-            // Si ambas están fijadas, ordenar por su índice en fixedStops (orden inverso)
-            return fixedStops.indexOf(b) - fixedStops.indexOf(a);
-        } else if (aFixed) {
-            return -1; // a va primero
-        } else if (bFixed) {
-            return 1; // b va primero
-        } else {
-            // Si ninguna está fijada, ordenar alfabéticamente
-            return a.localeCompare(b);
-        }
+// A refresh owns its cancellation signal and the exact favorite snapshot.
+const refreshState = { generation: 0, active: null, controller: null, cards: new WeakMap(), receipts: new WeakMap(), expiry: new WeakMap() };
+const REFRESH_BUDGET = 12000;
+const CARD_BUDGET = 10000;
+function favoriteSnapshot() {
+    const stored = JSON.parse(localStorage.getItem('busLines') || '[]');
+    const seen = new Set();
+    const lines = stored.filter(line => {
+        const key = favoriteElementId(line);
+        if (seen.has(key)) return false;
+        seen.add(key); return true;
     });
-
-    // Crea un nuevo array con los objetos ordenados
-    let sortedStopsArray = sortedStops.map(key => ({ stopId: key, lines: stops[key] }));
-
-    // OPTIMIZACIÓN: Usar DocumentFragment para batch DOM updates
-    const fragment = document.createDocumentFragment();
-
-    // Creamos las paradas una a una
-    (async () => {
-        for (let stop of sortedStopsArray) {
-            let stopId = stop.stopId;
-
-            let stopElement = document.getElementById(stopId);
-            if (!stopElement) {
-                stopElement = createStopElement(stopId, fragment, false); // Crear en el fragment
-            }
-
-            // OPTIMIZACIÓN: Obtener nombre y ubicación en paralelo
-            const [stopName, stopGeo] = await Promise.all([
-                getStopName(stopId),
-                getStopGeo(stopId)
-            ]);
-
-            if (stopName) {
-                let updatedName = `<span class="stop-name">${stopName} <span class="stopId">(${stopId})</span></span>`;
-                updateStopName(stopElement, updatedName, stopGeo);
-                stopElement.classList.remove('skeleton');
-                stopElement.querySelector('.stop-header').classList.remove('skeleton-text');
-            }
-
-            // Comprobar si la parada está suprimida
-            const stopSuppressed = suppressedStops.some(stop => stop.numero === stopId);
-            if (stopSuppressed) {
-                // Solo añadimos información si no la tenemos antes
-                if (!stopElement.classList.contains('suprimida')) {
-                    stopElement.classList.add('suprimida');
-                    let suppressedStopAlert = document.createElement('div');
-                    suppressedStopAlert.className = 'suppressedStopAlert';
-                    suppressedStopAlert.innerHTML = "Parada posiblemente suprimida en este momento, consulta las alertas en las líneas para más información";
-
-                    // Seleccionar el elemento stop-header dentro de stopElement
-                    const stopHeaderElement = stopElement.querySelector('.stop-header');
-                    if (stopHeaderElement) {
-                        // Insertar suppressedStopAlert justo después del stopHeaderElement
-                        stopHeaderElement.insertAdjacentElement('afterend', suppressedStopAlert);
-                    } else {
-                        // Si no hay un elemento h2, añadirlo al final de stopElement como antes
-                        stopElement.appendChild(suppressedStopAlert);
-                    }
-                }
-            } else {
-                // Si la parada no está suprimida, eliminar el div de alerta si existe
-                const suppressedStopAlert = stopElement.querySelector('.suppressedStopAlert');
-                if (suppressedStopAlert) {
-                    suppressedStopAlert.remove();
-                }
-            }
-
-            // Acumular HTML del sidebar sin actualizar el DOM
-            stopsListHTML += `<li><a class="sidebar-stop-link" data-stopid="${stopId}" href="#${stopId}">${stopName}</a></li>`;
-
-            // Creamos todas las líneas añadidas en esa parada, mostrando primero las numéricas y luego las que tienen una letra
-            const sortedLines = stops[stopId].sort((a, b) => {
-                const aNumber = parseInt(a.lineNumber, 10);
-                const bNumber = parseInt(b.lineNumber, 10);
-                const aIsNumber = !isNaN(aNumber);
-                const bIsNumber = !isNaN(bNumber);
-
-                if (aIsNumber && bIsNumber) {
-                    // Si ambos son números, compararlos numéricamente
-                    return aNumber - bNumber;
-                } else if (aIsNumber && !bIsNumber) {
-                    // Si a es un número y b no, a va primero
-                    return -1;
-                } else if (!aIsNumber && bIsNumber) {
-                    // Si a no es un número y b sí, b va primero
-                    return 1;
-                } else {
-                    // Si ambos no son números, compararlos alfabéticamente
-                    return a.lineNumber.localeCompare(b.lineNumber);
-                }
-            });
-
-            // OPTIMIZACIÓN 1: Crear elementos y preparar promesas para paralelización
-            const busTimePromises = sortedLines.map((line, index) => {
-                const busId = favoriteElementId(line);
-                let busElement = document.getElementById(busId);
-                // Solo creamos las líneas que no estaban creadas previamente
-                if (!busElement) {
-                    busElement = createBusElement(busId, line, index, stopElement);
-                } else if (isInitialLoad) {
-                    // Solo mostrar estado de actualización en la carga inicial, no en actualizaciones automáticas
-                    const horaTime = busElement.querySelector('.hora-tiempo');
-                    const tripInfo = busElement.querySelector('.trip-info');
-
-                    if (horaTime) {
-                        // Solo mostrar puntos de carga en la zona de horarios
-                        horaTime.innerHTML = `
-                            <div class="tiempo loading"></div>
-                            <div class="horaLlegada"></div>
-                        `;
-                    }
-
-                    // Limpiar solo datos variables que se van a actualizar
-                    if (tripInfo) {
-                        const ocupacion = tripInfo.querySelector('.ocupacion');
-                        const diferencia = tripInfo.querySelector('.diferencia');
-
-                        // Limpiar ocupación y diferencia, pero mantener destino
-                        if (ocupacion) ocupacion.textContent = '';
-                        if (diferencia) diferencia.textContent = '';
-                        // NO limpiar destino - se mantiene visible
-                    }
-                }
-
-                // Devolver la promesa de fetchBusTime junto con el elemento
-                return fetchBusTime(line.stopNumber, line.lineNumber, busElement, allAlerts, line.routeId)
-                    .then(() => {
-                        busElement.classList.remove('skeleton', 'skeleton-text');
-                    })
-                    .catch(error => {
-                        console.error(`Error fetching bus time for ${stopId}-${line.lineNumber}:`, error);
-                        busElement.classList.remove('skeleton', 'skeleton-text');
-                    });
-            });
-
-            // OPTIMIZACIÓN 1: Ejecutar todas las consultas en paralelo
-            Promise.all(busTimePromises).catch(error => {
-                console.error(`Error processing lines for stop ${stopId}:`, error);
-            });
-
-            createRemoveStopButton(stopId, stopElement);
-
-            // Botón para motrar horarios al final
-            let mostrarHorarios = stopElement.querySelector('.mostrar-horarios');
-            // Para asegurarnos que queda al final al añadir una linea lo borramos y lo volvemos a colocar
-            if (mostrarHorarios) {
-                mostrarHorarios.remove();
-            }
-            mostrarHorarios = createMostrarHorarios(stopId, stopElement, horariosBox);
-
-            // Asegurarse de quitar todas las clases skeleton restantes
-            stopElement.querySelectorAll('.skeleton, .skeleton-text').forEach(el => {
-                el.classList.remove('skeleton', 'skeleton-text');
-            });
-        }
-
-        // OPTIMIZACIÓN: Actualizar el sidebar una sola vez al final
-        if (fragment.hasChildNodes()) {
-            busList.appendChild(fragment);
-        }
-
-        // Actualizar el sidebar HTML una sola vez
-        sidebarStops.innerHTML = `
-            <h2>Tus paradas</h2><ul>${stopsListHTML}</ul>
-            <p class="sidebar-footer">fijará una parada arriba en la lista</p>
-        `;
-
-        // Añadir event listeners una sola vez
-        const stopLinks = sidebarStops.querySelectorAll('.sidebar-stop-link');
-        stopLinks.forEach(link => {
-            link.addEventListener('click', function (event) {
-                event.preventDefault();
-                toogleSidebar();
-                closeAllDialogs(dialogIds);
-                const dialogState = {
-                    dialogType: 'home'
-                };
-                history.replaceState(dialogState, document.title, '#/');
-                const linkStopId = link.getAttribute('data-stopid');
-                const stopElement = document.getElementById(linkStopId);
-                if (stopElement) {
-                    scrollToElement(stopElement);
-                }
-            });
-        });
-    })().catch(error => {
-        console.error('Error processing stops:', error);
-    });
-
-    removeObsoleteElements(stops);
-    //updateLastUpdatedTime();
+    const fixed = JSON.parse(localStorage.getItem('fixedStops') || '[]').map(String);
+    return { lines, fixed, key: JSON.stringify([lines.map(favoriteElementId), fixed]) };
 }
-
-// Global object to store event listeners
-const globalEventListeners = {
-    alertIcon: new Set(),
-    occupancy: new Set(),
-    lineItem: new Set()
-};
-
+function cancelBusRefresh() {
+    refreshState.controller?.abort();
+    refreshState.active = null;
+    refreshState.generation++;
+}
+function currentCard(card, generation, signal) {
+    return !signal?.aborted && refreshState.generation === generation &&
+        card.isConnected && refreshState.cards.get(card) === generation &&
+        favoriteSnapshot().lines.some(line => favoriteElementId(line) === card.id);
+}
+function withDeadline(work, parentSignal, ms) {
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    if (parentSignal?.aborted) abort();
+    else parentSignal?.addEventListener('abort', abort, {once: true});
+    const timer = setTimeout(abort, ms);
+    let rejectAbort;
+    const cancelled = new Promise((_, reject) => {
+        rejectAbort = () => reject(new Error('Refresh cancelled or timed out'));
+        if (controller.signal.aborted) rejectAbort();
+        else controller.signal.addEventListener('abort', rejectAbort, {once: true});
+    });
+    return Promise.race([Promise.resolve().then(() => {
+        if (controller.signal.aborted) throw new Error('Refresh cancelled or timed out');
+        return work(controller.signal);
+    }), cancelled]).finally(() => {
+        clearTimeout(timer);
+        controller.signal.removeEventListener('abort', rejectAbort);
+        parentSignal?.removeEventListener('abort', abort);
+        controller.abort();
+    });
+}
+function updateBusList(isInitialLoad = false) {
+    if (document.visibilityState === 'hidden') return Promise.resolve();
+    const snapshot = favoriteSnapshot();
+    if (refreshState.active?.key === snapshot.key && !refreshState.active.controller.signal.aborted)
+        return refreshState.active.promise;
+    cancelBusRefresh();
+    const generation = refreshState.generation;
+    const controller = new AbortController();
+    refreshState.controller = controller;
+    const active = {key: snapshot.key, controller, promise: null, auxiliary: [], future: []};
+    refreshState.active = active;
+    active.promise = runBusRefresh(snapshot, generation, controller)
+        .finally(() => { if (refreshState.active === active) refreshState.active = null; });
+    return active.promise;
+}
+async function runBusRefresh({lines, fixed}, generation, controller) {
+    const signal = controller.signal;
+    const valid = () => !signal.aborted && generation === refreshState.generation;
+    const legend = document.getElementById('legend');
+    legend.style.display = lines.length ? 'block' : 'none';
+    document.getElementById('removeAllButton').style.display = lines.length ? 'flex' : 'none';
+    removeAlertsForUnfollowedLines(lines);
+    const stops = groupByStops(lines);
+    const list = document.getElementById('busList');
+    const sidebar = document.getElementById('sidebar-stops');
+    const ids = Object.keys(stops).sort((a,b) => {
+        const ai = fixed.indexOf(a), bi = fixed.indexOf(b);
+        return ai >= 0 || bi >= 0 ? (bi < 0 ? -1 : ai < 0 ? 1 : bi-ai) : a.localeCompare(b);
+    });
+    document.querySelectorAll('.stop-block').forEach(el => {
+        if (!stops[el.id]) {
+            el.querySelectorAll('.line-info').forEach(removeExistingEventListeners);
+            el.remove();
+        } else {
+            const wanted = new Set(stops[el.id].map(favoriteElementId));
+            el.querySelectorAll('.line-info').forEach(card => {
+                if (!wanted.has(card.id)) { removeExistingEventListeners(card); card.remove(); }
+            });
+        }
+    });
+    const jobs = [];
+    sidebar.innerHTML = '<h2>Tus paradas</h2><ul></ul><p class="sidebar-footer">fijará una parada arriba en la lista</p>';
+    let stopIndex = 0;
+    for (const id of ids) {
+        const stop = document.getElementById(id) || createStopElement(id, list);
+        // The initial placeholder must not persist while arrivals refresh or
+        // metadata is unavailable. Keep the existing name visible.
+        stop.classList.remove('skeleton');
+        stop.querySelector('.stop-header')?.classList.remove('skeleton-text');
+        // Moving an existing block restarts its fade animation on resume.
+        if (list.children[stopIndex] !== stop) list.insertBefore(stop, list.children[stopIndex] || null);
+        stopIndex++;
+        const link = document.createElement('a');
+        link.className = 'sidebar-stop-link'; link.dataset.stopid = id; link.href = '#' + id;
+        link.textContent = stop.querySelector('.stop-name')?.textContent || id;
+        const li = document.createElement('li'); li.appendChild(link); sidebar.querySelector('ul').appendChild(li);
+        link.onclick = event => {
+            event.preventDefault(); toogleSidebar(); closeAllDialogs(dialogIds);
+            history.replaceState({dialogType:'home'}, document.title, '#/');
+            scrollToElement(stop);
+        };
+        const sorted = [...stops[id]].sort((a,b) => {
+            const an = parseInt(a.lineNumber,10), bn = parseInt(b.lineNumber,10);
+            return Number.isFinite(an) && Number.isFinite(bn) ? an-bn :
+                Number.isFinite(an) ? -1 : Number.isFinite(bn) ? 1 : String(a.lineNumber).localeCompare(String(b.lineNumber));
+        });
+        sorted.forEach((line, index) => {
+            const card = document.getElementById(favoriteElementId(line)) ||
+                createBusElement(favoriteElementId(line), line, index, stop, true);
+            const atIndex = stop.querySelectorAll(':scope > .line-info')[index];
+            if (atIndex !== card) stop.insertBefore(card, atIndex || stop.querySelector('.remove-stop, .mostrar-horarios') || null);
+            refreshState.cards.set(card, generation);
+            markArrivalFreshness(card);
+            const receipt = refreshState.receipts.get(card);
+            if (receipt?.realtime) {
+                card.classList.add('refresh-pending');
+                card.classList.remove('refresh-stale');
+                card.title = 'Actualizando; último dato recibido anteriormente';
+            }
+            jobs.push({line, card});
+        });
+        if (!stop.querySelector('.remove-stop')) createRemoveStopButton(id, stop);
+        const more = stop.querySelector('.mostrar-horarios');
+        if (more) stop.appendChild(more);
+        else createMostrarHorarios(id, stop, document.getElementById('horarios-box'));
+    }
+    if (!jobs.length) return;
+    // Auxiliary data never gates the first arrival.
+    Promise.all([fetchAllBusAlerts(signal), fetchSuppressedStops(signal)]).then(([alerts, suppressed]) => {
+        if (!valid()) return;
+        displayGlobalAlertsBanner(filterBusAlerts(alerts, null));
+        for (const id of ids) {
+            const stop = document.getElementById(id);
+            if (!stop) continue;
+            const suppressedNow = suppressed.some(s => String(s.numero) === id);
+            stop.classList.toggle('suprimida', suppressedNow);
+            if (!suppressedNow) stop.querySelector('.suppressedStopAlert')?.remove();
+            else if (!stop.querySelector('.suppressedStopAlert')) {
+                const el = document.createElement('div'); el.className = 'suppressedStopAlert';
+                el.textContent = 'Parada posiblemente suprimida en este momento, consulta las alertas en las líneas para más información';
+                stop.querySelector('.stop-header')?.after(el);
+            }
+        }
+        for (const {line, card} of jobs) {
+            if (!currentCard(card, generation, signal)) continue;
+            const list = filterBusAlerts(alerts, line.lineNumber);
+            updateLineAlerts(line.lineNumber, list);
+            const icon = card.querySelector('.alert-icon');
+            if (icon) icon.textContent = list.length ? '⚠️' : '';
+        }
+    }).catch(() => {});
+    for (const id of ids) {
+        const stop = document.getElementById(id);
+        const sample = jobs.find(j => String(j.line.stopNumber) === id);
+        // Schedule responses can provide metadata without discovery.
+        if (sample) sample.card.addEventListener('stopmetadata', event => {
+            if (!valid() || !stop.isConnected) return;
+            const data = event.detail;
+            if (data?.parada) {
+                const p = data.parada;
+                updateStopName(stop, '<span class="stop-name">' + escapeRouteHtml(p.parada || id) + ' <span class="stopId">(' + escapeRouteHtml(id) + ')</span></span>', {x:p.longitud,y:p.latitud});
+                sidebar.querySelectorAll('.sidebar-stop-link').forEach(link => {
+                    if (link.dataset.stopid === id) link.textContent = p.parada || id;
+                });
+            }
+        }, {once:true, signal});
+        Promise.all([getStopName(id), getStopGeo(id)]).then(([name, geo]) => {
+            if (!valid() || !stop?.isConnected || !name || !geo) return;
+            updateStopName(stop, '<span class="stop-name">' + escapeRouteHtml(name) + ' <span class="stopId">(' + escapeRouteHtml(id) + ')</span></span>', geo);
+            sidebar.querySelectorAll('.sidebar-stop-link').forEach(link => {
+                if (link.dataset.stopid === id) link.textContent = name;
+            });
+        }).catch(() => {});
+    }
+    const auxiliary = refreshState.active.auxiliary;
+    const expires = Date.now() + REFRESH_BUDGET;
+    let auxIndex = 0, auxRunning = 0;
+    function pumpAuxiliary() {
+        while (valid() && auxRunning < 4 && auxIndex < auxiliary.length && Date.now() < expires) {
+            const task = auxiliary[auxIndex++];
+            auxRunning++;
+            void withDeadline(task, signal, Math.min(5000, expires - Date.now()))
+                .catch(() => {}).finally(() => { auxRunning--; pumpAuxiliary(); });
+        }
+    }
+    let next = 0;
+    const deadline = setTimeout(() => controller.abort(), REFRESH_BUDGET);
+    try {
+        await Promise.all(Array.from({length: Math.min(6, jobs.length)}, async () => {
+            while (valid()) {
+                const job = jobs[next++];
+                if (!job) break;
+                const {line, card} = job;
+                try {
+                    await withDeadline(s => fetchBusTime(line.stopNumber, line.lineNumber, card, [], line.routeId, generation, s), signal, CARD_BUDGET);
+                } catch (_) {
+                    if (currentCard(card, generation, signal) && !refreshState.receipts.has(card))
+                        renderBusDataUnavailable(card, line.lineNumber);
+                    else if (currentCard(card, generation, signal)) markRefreshFailed(card);
+                }
+            }
+        }));
+        pumpAuxiliary();
+        // Search future service days only after every today's schedule has been attempted.
+        let futureIndex = 0;
+        const future = refreshState.active?.future || [];
+        await Promise.all(Array.from({length: Math.min(4, future.length)}, async () => {
+            while (valid()) {
+                const task = future[futureIndex++];
+                if (!task) return;
+                try { await withDeadline(task.run, signal, CARD_BUDGET); }
+                catch (_) {
+                    if (currentCard(task.card, generation, signal))
+                        renderBusDataUnavailable(task.card, task.line.lineNumber);
+                }
+            }
+        }));
+    } finally {
+        clearTimeout(deadline);
+        pumpAuxiliary();
+        // Cards still queued at the global deadline must reach a terminal state.
+        if (signal.aborted && generation === refreshState.generation) {
+            for (const {line, card} of jobs) {
+                if (!card.isConnected) continue;
+                if (!refreshState.receipts.has(card) && card.querySelector('.skeleton, .skeleton-text, .loading'))
+                    renderBusDataUnavailable(card, line.lineNumber);
+                else markRefreshFailed(card);
+            }
+        }
+    }
+}
+const cardListeners = new WeakMap();
+function markRefreshFailed(card) {
+    card.classList.remove('refresh-pending');
+    if (refreshState.receipts.get(card)?.realtime) {
+        card.classList.add('refresh-stale');
+        card.title = 'Último dato recibido anteriormente';
+    }
+}
+function restoreExpiredCardActions(card) {
+    const generation = refreshState.generation;
+    const line = card.dataset.lineNumber;
+    const stop = card.dataset.stopNumber;
+    if (!line || !stop) return;
+    addEventListeners(card, {}, line, stop);
+    createInfoPanel([], stop, line, null, card.dataset.routeId || null).then(panel => {
+        if (card.isConnected && generation === refreshState.generation &&
+            !card.querySelector('.additional-info-panel')) card.appendChild(panel);
+    }).catch(() => {});
+}
+function arrivalReceiptRemaining(received, arrival, now = Date.now()) {
+    if (!Number.isFinite(received) || !Number.isFinite(arrival)) return 0;
+    return Math.max(0, Math.min(received + 90000, arrival) - now);
+}
+function markArrivalFreshness(card) {
+    const receipt = refreshState.receipts.get(card);
+    if (!receipt) return;
+    const now = Date.now();
+    if (receipt.realtime && !arrivalReceiptRemaining(receipt.received, receipt.arrival, now)) {
+        card.classList.remove('realtime', 'propagated', 'refresh-pending', 'refresh-stale');
+        card.removeAttribute('title');
+        receipt.realtime = false;
+        if (Number.isFinite(receipt.scheduled) && receipt.scheduled > now) {
+            receipt.arrival = receipt.scheduled;
+            card.classList.add('programado');
+            // Discard live vehicle actions and occupancy with the expired observation.
+            removeExistingEventListeners(card);
+            card.querySelector('.additional-info-panel')?.remove();
+            const vehicle = card.querySelector('.linea');
+            if (vehicle) {
+                delete vehicle.dataset.tripId;
+                delete vehicle.dataset.vehicleId;
+                delete vehicle.dataset.matricula;
+            }
+            const occupancy = card.querySelector('.ocupacion');
+            if (occupancy) { occupancy.className = 'ocupacion'; occupancy.textContent = ''; occupancy.removeAttribute('title'); }
+            const label = card.querySelector('.horaLlegada');
+            if (label) label.textContent = new Date(receipt.scheduled).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit', hour12:false});
+            const diff = card.querySelector('.diferencia');
+            if (diff) diff.textContent = 'programado';
+        } else {
+            refreshState.receipts.delete(card);
+            renderBusDataUnavailable(card, card.dataset.lineNumber);
+            restoreExpiredCardActions(card);
+            return;
+        }
+    }
+    const minutes = Math.max(0, Math.floor((receipt.arrival - now) / 60000));
+    if (receipt.arrival <= now) {
+        refreshState.receipts.delete(card);
+        renderBusDataUnavailable(card, card.dataset.lineNumber);
+        restoreExpiredCardActions(card);
+        return;
+    }
+    const time = card.querySelector('.tiempo');
+    if (!receipt.realtime && new Date(receipt.arrival).toDateString() !== new Date(now).toDateString()) {
+        if (time) {
+            time.className = 'tiempo futuro';
+            time.textContent = ['Domingo','Lunes','Martes','Miércoles','Jueves','Viernes','Sábado'][new Date(receipt.arrival).getDay()];
+        }
+        return;
+    }
+    if (time) time.innerHTML = minutes > 59 ? Math.floor(minutes/60) + 'h <p>' + minutes%60 + ' min' : minutes + ' <p>min';
+}
 // El diálogo de avisos vive fuera de las tarjetas porque las tarjetas se
 // reconstruyen cada 30 segundos. Mantener un único estado evita que una
 // actualización cierre el diálogo o acumule elementos/listeners duplicados.
@@ -1567,8 +1669,12 @@ function updateLineAlerts(lineNumber, alerts) {
  * @throws {Error} Si no se puede recuperar los datos del API.
  */
 function renderBusDataUnavailable(lineItem, lineNumber, alertIcon = '', message = 'Sin datos ahora') {
+    refreshState.receipts.delete(lineItem);
+    removeExistingEventListeners(lineItem);
+    lineItem.removeAttribute('title');
+    clearTimeout(refreshState.expiry.get(lineItem));
     lineItem.classList.remove(
-        'realtime',
+        'skeleton', 'skeleton-text', 'realtime',
         'programado',
         'propagated',
         'loading-state',
@@ -1596,19 +1702,26 @@ function renderBusDataUnavailable(lineItem, lineNumber, alertIcon = '', message 
         `;
 }
 
-async function fetchBusTime(stopNumber, lineNumber, lineItem, allAlerts, routeId = null) {
+async function fetchBusTime(stopNumber, lineNumber, lineItem, allAlerts, routeId = null, generation = refreshState.generation, signal = undefined, futurePass = false, initialData = null, receivedAt = null) {
+    const valid = () => currentCard(lineItem, generation, signal);
+    let received;
     // URL del API con estáticos y tiempo real
     // Recuperamos si hay alertas para esa linea
     const busLineAlerts = filterBusAlerts(allAlerts, lineNumber);
-    updateLineAlerts(lineNumber, busLineAlerts);
-    const alertIcon = busLineAlerts.length > 0 ? '⚠️' : '';
+    if (busLineAlerts.length) updateLineAlerts(lineNumber, busLineAlerts);
+    let alertIcon = (lineAlertsByLine.get(String(lineNumber)) || busLineAlerts).length > 0 ? '⚠️' : '';
 
     let busesProximos;
     let busMasCercano = null;
 
     try {
-        const scheduledData = await fetchRouteSchedule(stopNumber, lineNumber, null, routeId);
-        lineItem.classList.remove('no-data');
+        const scheduledData = initialData || await fetchRouteSchedule(stopNumber, lineNumber, null, routeId, signal);
+        received = receivedAt ?? Date.now();
+        if (!valid()) return;
+        alertIcon = lineAlertsByLine.has(String(lineNumber)) ? '⚠️' : '';
+        const panelWasOpen = !!lineItem.querySelector('.additional-info-panel.open');
+        lineItem.classList.remove('no-data', 'refresh-pending', 'refresh-stale');
+        lineItem.removeAttribute('title');
 
         // Agrupar los datos por trip_id para una mejor búsqueda
         rememberStopRoutes(stopNumber, scheduledData.lineas);
@@ -1621,7 +1734,8 @@ async function fetchBusTime(stopNumber, lineNumber, lineItem, allAlerts, routeId
             renderBusDataUnavailable(lineItem, lineNumber, alertIcon, message);
             removeExistingEventListeners(lineItem);
             addEventListeners(lineItem, {}, lineNumber, stopNumber);
-            lineItem.appendChild(await createInfoPanel([], stopNumber, lineNumber, null, routeId));
+            const panel = await createInfoPanel([], stopNumber, lineNumber, null, routeId);
+            if (valid()) lineItem.appendChild(panel);
             return;
         }
         const effectiveRouteId = routeId || routeIdOf(selectedRows[0]);
@@ -1631,60 +1745,41 @@ async function fetchBusTime(stopNumber, lineNumber, lineItem, allAlerts, routeId
         // Si no hay datos para esa línea, no hacemos nada
         if (busesLinea) {
             // Filtrar y encontrar el bus más cercano para la línea específica
-            busMasCercano = await elegirBusMasCercano(busesLinea, stopNumber, lineNumber, routeId, effectiveRouteId);
+            busMasCercano = await elegirBusMasCercano(busesLinea, stopNumber, lineNumber, routeId, effectiveRouteId, signal, () => {
+                if (valid()) {
+                    renderBusDataUnavailable(lineItem, lineNumber, alertIcon, '');
+                    const time = lineItem.querySelector('.tiempo');
+                    if (time) time.className = 'tiempo loading';
+                }
+            }, !futurePass);
+            if (!valid()) return;
+            if (busMasCercano?.pendingFuture) {
+                refreshState.active?.future.push({card:lineItem, line:{lineNumber}, run:s =>
+                    fetchBusTime(stopNumber, lineNumber, lineItem, allAlerts, routeId, generation, s, true, scheduledData, received)});
+                return;
+            }
+
+            // Selection can finish long after the response was received.
+            if (busMasCercano?.realTime?.fechaHoraLlegada && !arrivalReceiptRemaining(
+                received, Date.parse(busMasCercano.realTime.fechaHoraLlegada))) {
+                const scheduled = busMasCercano.scheduled;
+                const scheduledArrival = Date.parse(scheduled?.fechaHoraLlegada);
+                if (!scheduled || String(scheduled.tripId) !== String(busMasCercano.trip_id) ||
+                    !Number.isFinite(scheduledArrival) || scheduledArrival <= Date.now()) {
+                    renderBusDataUnavailable(lineItem, lineNumber, alertIcon);
+                    restoreExpiredCardActions(lineItem);
+                    return;
+                }
+                busMasCercano = {...busMasCercano, realTime:null};
+            }
 
             if (busMasCercano) {
-                let horaLlegada;
-                let tiempoRestante;
-                let diferencia;
-                let ubicacionLat;
-                let ubicacionLon;
-                let busInfo;
-                let vehicleId;
-                let matricula;
-                let velocidad;
-                let futureDate;
-
-                let tripId = busMasCercano.trip_id;
-                let ocupacion;
-                let ocupacionClass = null;
-                let ocupacionDescription = 'Sin datos de ocupación';
+                lineItem.classList.remove('no-data');
+                let horaLlegada, tiempoRestante, diferencia, futureDate;
+                const tripId = busMasCercano.trip_id;
+                const ocupacionClass = null, ocupacionDescription = 'Sin datos de ocupación';
+                const vehicleId = null, matricula = null;
                 let estado;
-
-                // Datos de ocupación
-                if (tripId) {
-                    // Recuperamos datos del bus en este trip
-                    busInfo = await fetchBusInfo(tripId);
-
-                    if (busInfo) {
-                        ocupacion = busInfo.ocupacion ? busInfo.ocupacion : null;
-                        // Si no es null asignamos la clase
-                        if (ocupacion) {
-                            const occupancyStatusMapping = {
-                                'no': 'Sin datos de ocupación',
-                                'empty': 'Todos los asientos estn libres',
-                                'many': 'Hay bastantes asientos libres',
-                                'few': 'Hay pocos asientos libres',
-                                'standing': 'No hay asientos, solo de pie',
-                                'crushed': 'No hay casi hueco libre',
-                                'full': 'Bus lleno, no hay sitios',
-                                'not': 'Bus lleno, no admite más personas',
-                            };
-                            ocupacionDescription = occupancyStatusMapping[ocupacion];
-                            ocupacionClass = ocupacion;
-                        }
-
-                        ubicacionLat = busInfo.latitud ? busInfo.latitud : null;
-                        ubicacionLon = busInfo.longitud ? busInfo.longitud : null;
-                        velocidad = busInfo.velocidad ? busInfo.velocidad : null;
-                        vehicleId = busInfo.vehicleId ? busInfo.vehicleId : null;
-                        matricula = busInfo.matricula ? cleanMatricula(busInfo.matricula) : null;
-                    }
-                }
-
-                // Obtener los próximos 2 buses
-                busesProximos = await getNextBuses(busMasCercano, busesLinea, stopNumber, lineNumber, 2, routeId, effectiveRouteId);
-
                 // Si hay datos en tiempo real, usarlos, de lo contrario, usar los programados
                 if (busMasCercano.realTime && busMasCercano.realTime.fechaHoraLlegada) {
                     // Crear un objeto Date con la fecha y hora de llegada
@@ -1796,7 +1891,7 @@ async function fetchBusTime(stopNumber, lineNumber, lineItem, allAlerts, routeId
                     destino = destino.substring(0, 25) + "...";
                 }
 
-                let horaLlegadaProgramada = new Date(busMasCercano.scheduled.fechaHoraLlegada).toLocaleString('es-ES', { hour: '2-digit', minute: '2-digit', hour12: false });
+                let horaLlegadaProgramada = new Date(busMasCercano.scheduled?.fechaHoraLlegada || horaLlegada).toLocaleString('es-ES', { hour: '2-digit', minute: '2-digit', hour12: false });
 
                 // Formato tiempo restante a mostrar
                 let tiempoRestanteHTML;
@@ -1862,27 +1957,21 @@ async function fetchBusTime(stopNumber, lineNumber, lineItem, allAlerts, routeId
                 `;
                 }
 
-                // Guarda si el elemento tenía la clase 'highlight'
-                let hadHighlight = lineItem.classList.contains('highlight');
-
-                // Elimina la clase 'highlight' temporalmente si la tenía
-                if (hadHighlight) {
-                    lineItem.classList.remove('highlight');
+                refreshState.receipts.set(lineItem, {
+                    received, arrival: horaLlegada instanceof Date ? horaLlegada.getTime() : Date.parse(busMasCercano.realTime?.fechaHoraLlegada || busMasCercano.scheduled?.fechaHoraLlegada),
+                    scheduled: Date.parse(busMasCercano.scheduled?.fechaHoraLlegada),
+                    realtime: !!busMasCercano.realTime?.fechaHoraLlegada
+                });
+                clearTimeout(refreshState.expiry.get(lineItem));
+                if (refreshState.receipts.get(lineItem).realtime) {
+                    const timer = setTimeout(() => {
+                        if (lineItem.isConnected) markArrivalFreshness(lineItem);
+                    }, arrivalReceiptRemaining(received, refreshState.receipts.get(lineItem).arrival));
+                    refreshState.expiry.set(lineItem, timer);
                 }
-
-                // Aplica la clase 'highlight-update'
-                lineItem.classList.add('highlight-update');
-
-                // Espera 1 segundo, luego elimina 'highlight-update' y restaura 'highlight' si es necesario
-                setTimeout(function () {
-                    lineItem.classList.remove('highlight-update');
-                    if (hadHighlight) {
-                        lineItem.classList.add('highlight');
-                    }
-                }, 500);
-
+                lineItem.dispatchEvent(new CustomEvent('stopmetadata', {detail: {parada: scheduledData.parada?.[0]}}));
                 // Comprobamos si hay que mandar notificaciones
-                checkAndSendBusArrivalNotification(tiempoRestante, lineNumber, stopNumber, scheduledData.parada[0].parada);
+                checkAndSendBusArrivalNotification(tiempoRestante, lineNumber, stopNumber, scheduledData.parada?.[0]?.parada || stopNumber);
 
             } else {
                 // Si no hay bus más cercano
@@ -1932,26 +2021,66 @@ async function fetchBusTime(stopNumber, lineNumber, lineItem, allAlerts, routeId
         // Borramos event listeners antes de añadir los nuevos
         removeExistingEventListeners(lineItem);
 
+        // Alerts may have arrived while the schedule was pending.
+        alertIcon = lineAlertsByLine.has(String(lineNumber)) ? '⚠️' : '';
+        const alertElement = lineItem.querySelector('.alert-icon');
+        if (alertElement) alertElement.textContent = alertIcon;
         // Eventos click a diferentes elementos generados dinámicamente
         paintRoute(lineItem.querySelector('.linea'), busMasCercano?.route || selectedRows[0]);
         addEventListeners(lineItem, { ...scheduledData, lineas: selectedRows }, lineNumber, stopNumber, busMasCercano?.route);
 
-        // Creamos el panel informativo desplegable
-        const infoPanel = await createInfoPanel(busesProximos, stopNumber, lineNumber, busMasCercano, routeId);
-        lineItem.appendChild(infoPanel);
-
+        lineItem.classList.remove('skeleton', 'skeleton-text');
+        const initialPanel = await createInfoPanel([], stopNumber, lineNumber, busMasCercano, routeId);
+        if (!valid()) return;
+        if (panelWasOpen) initialPanel.classList.add('open');
+        lineItem.appendChild(initialPanel);
+        const auxiliaryValid = () => currentCard(lineItem, generation);
+        refreshState.active?.auxiliary.push(async auxSignal => {
+            if (!auxiliaryValid() || auxSignal.aborted) return;
+            const info = busMasCercano?.trip_id ? await fetchBusInfo(busMasCercano.trip_id, auxSignal) : null;
+            if (!auxiliaryValid() || auxSignal.aborted) return;
+            if (info?.ocupacion) {
+                const labels = {no:'Sin datos de ocupación', empty:'Todos los asientos están libres',
+                    many:'Hay bastantes asientos libres', few:'Hay pocos asientos libres',
+                    standing:'No hay asientos, solo de pie', crushed:'No hay casi hueco libre',
+                    full:'Bus lleno, no hay sitios', not:'Bus lleno, no admite más personas'};
+                const occupancy = lineItem.querySelector('.ocupacion');
+                if (occupancy) {
+                    occupancy.classList.add(info.ocupacion);
+                    occupancy.textContent = occupancy.title = labels[info.ocupacion] || 'Sin datos de ocupación';
+                }
+            }
+            const vehicle = lineItem.querySelector('.linea');
+            if (vehicle && info) {
+                vehicle.dataset.vehicleId = info.vehicleId || '';
+                vehicle.dataset.matricula = info.matricula ? cleanMatricula(info.matricula) : '';
+            }
+            let buses = [];
+            try {
+                if (busMasCercano && busesLinea)
+                    buses = await getNextBuses(busMasCercano, busesLinea, stopNumber, lineNumber, 2, routeId, effectiveRouteId, auxSignal);
+            } catch (_) {}
+            if (!auxiliaryValid() || auxSignal.aborted) return;
+            const panel = await createInfoPanel(buses, stopNumber, lineNumber, busMasCercano, routeId);
+            if (auxiliaryValid() && !auxSignal.aborted) {
+                const existing = lineItem.querySelector('.additional-info-panel');
+                if (existing && !existing.classList.contains('open')) existing.replaceWith(panel);
+                else if (!existing) lineItem.appendChild(panel);
+            }
+        });
     } catch (error) {
+        if (!valid()) return;
         console.warn('No se han podido cargar los datos de la línea:', error);
+        if (refreshState.receipts.has(lineItem)) {
+            markRefreshFailed(lineItem);
+        } else {
+            renderBusDataUnavailable(lineItem, lineNumber, alertIcon);
+            removeExistingEventListeners(lineItem);
+            addEventListeners(lineItem, {}, lineNumber, stopNumber);
+            const panel = await createInfoPanel([], stopNumber, lineNumber, null, routeId);
+            if (valid()) lineItem.appendChild(panel);
+        }
 
-        // La actualización periódica volverá a consultar la línea. Mientras
-        // tanto, dejamos un estado estable que no parece un error activo ni
-        // una carga infinita.
-        renderBusDataUnavailable(lineItem, lineNumber, alertIcon);
-        removeExistingEventListeners(lineItem);
-        addEventListeners(lineItem, {}, lineNumber, stopNumber);
-
-        const infoPanel = await createInfoPanel(busesProximos, stopNumber, lineNumber, null, routeId);
-        lineItem.appendChild(infoPanel);
     };
 }
 
@@ -1969,29 +2098,8 @@ async function fetchBusTime(stopNumber, lineNumber, lineItem, allAlerts, routeId
  * @throws {Error} Si no se puede encontrar un elemento específico.
  */
 function removeExistingEventListeners(lineItem) {
-    // Remove alert icon listener
-    const alertIcon = lineItem.querySelector('.alert-icon');
-    if (alertIcon) {
-        globalEventListeners.alertIcon.forEach(listener => {
-            alertIcon.removeEventListener('click', listener);
-        });
-        globalEventListeners.alertIcon.clear();
-    }
-
-    // Remove occupancy listener
-    const occupancyElement = lineItem.querySelector('.ocupacion');
-    if (occupancyElement) {
-        globalEventListeners.occupancy.forEach(listener => {
-            occupancyElement.removeEventListener('click', listener);
-        });
-        globalEventListeners.occupancy.clear();
-    }
-
-    // Remove lineItem listener
-    globalEventListeners.lineItem.forEach(listener => {
-        lineItem.removeEventListener('click', listener);
-    });
-    globalEventListeners.lineItem.clear();
+    cardListeners.get(lineItem)?.abort();
+    cardListeners.delete(lineItem);
 }
 
 /**
@@ -2078,6 +2186,10 @@ function openTripMap(busData, paradaData, options = {}) {
 window.openTripMap = openTripMap;
 
 function addEventListeners(lineItem, scheduledData, lineNumber, stopNumber, route = null) {
+    removeExistingEventListeners(lineItem);
+    const owner = new AbortController();
+    cardListeners.set(lineItem, owner);
+    const options = {signal: owner.signal};
     // Add alert icon listener
     const alertIcon = lineItem.querySelector('.alert-icon');
     if (alertIcon) {
@@ -2085,8 +2197,7 @@ function addEventListeners(lineItem, scheduledData, lineNumber, stopNumber, rout
             event.stopPropagation();
             showLineAlertsDialog(lineNumber);
         };
-        alertIcon.addEventListener('click', alertListener);
-        globalEventListeners.alertIcon.add(alertListener);
+        alertIcon.addEventListener('click', alertListener, options);
     }
 
     // Add occupancy listener para mostrar la ocupación al hacer clic
@@ -2096,8 +2207,7 @@ function addEventListeners(lineItem, scheduledData, lineNumber, stopNumber, rout
             event.stopPropagation();
             showNotice('', occupancyElement.textContent);
         };
-        occupancyElement.addEventListener('click', occupancyListener);
-        globalEventListeners.occupancy.add(occupancyListener);
+        occupancyElement.addEventListener('click', occupancyListener, options);
     }
 
     // Add lineItem listener para mostrar el mapa al hacer clic
@@ -2149,8 +2259,7 @@ function addEventListeners(lineItem, scheduledData, lineNumber, stopNumber, rout
 
         scrollToElement(this);
     };
-    lineItem.addEventListener('click', lineItemListener);
-    globalEventListeners.lineItem.add(lineItemListener);
+    lineItem.addEventListener('click', lineItemListener, options);
 }
 
 /**
@@ -2273,7 +2382,7 @@ function combineBusDataFromTwoDays(day1Data, day2Data) {
  * 
  * @throws {Error} Si no se proporciona un objeto válido de buses.
  */
-async function elegirBusMasCercano(buses, stopNumber, lineNumber, routeId = null, identityId = routeId) {
+async function elegirBusMasCercano(buses, stopNumber, lineNumber, routeId = null, identityId = routeId, signal = undefined, onNoToday = null, deferFuture = false) {
     if (!buses) return null;
 
     let busMasCercanoHoy = null;
@@ -2314,7 +2423,8 @@ async function elegirBusMasCercano(buses, stopNumber, lineNumber, routeId = null
     if (currentHour >= 0 && currentHour < 5) {
         // Consultar primero los buses programados del día anterior por si hay buses nocturnos
         // se consideran nocturnos si llegan entre las 0:00 y las 5:00
-        const busesYesterdayData = await fetchScheduledBuses(stopNumber, lineNumber, yesterdayDate, routeId);
+        const busesYesterdayData = await fetchScheduledBuses(stopNumber, lineNumber, yesterdayDate, routeId, signal);
+        if (!busesYesterdayData || signal?.aborted) throw new Error('Schedule unavailable');
         const busesYesterday = combineBusData(busesYesterdayData || {lineas: []}, lineNumber, identityId);
         // Agrupar los datos de ayer y hoy por trip_id
         const combinedData = combineBusDataFromTwoDays(buses, busesYesterday[lineNumber] || {});
@@ -2340,11 +2450,15 @@ async function elegirBusMasCercano(buses, stopNumber, lineNumber, routeId = null
 
     // Si no se encontró un bus para hoy, buscar en los días siguientes
     if (!busMasCercanoHoy) {
+        if (signal?.aborted) throw new Error("Cancelled");
+        if (onNoToday) onNoToday();
+        if (deferFuture) return {pendingFuture:true};
         const maxDaysToLookAhead = 10; // Límite de días a buscar
         for (let i = 1; i <= maxDaysToLookAhead; i++) {
             const futureDate = getFutureDate(i);
             // Realizar una llamada a la API para obtener los buses programados de i días en el futuro
-            const scheduledBusesFuture = await fetchScheduledBuses(stopNumber, lineNumber, futureDate, routeId);
+            const scheduledBusesFuture = await fetchScheduledBuses(stopNumber, lineNumber, futureDate, routeId, signal);
+            if (!scheduledBusesFuture || signal?.aborted) throw new Error("Schedule unavailable");
             // Agrupar los datos por trip_id para una mejor búsqueda
             const combinedData = combineBusData(scheduledBusesFuture || {lineas: []}, lineNumber, identityId);
             let busesLinea = combinedData[lineNumber];
@@ -2379,91 +2493,28 @@ async function elegirBusMasCercano(buses, stopNumber, lineNumber, routeId = null
  * 
  * @throws {Error} Si no se proporciona un objeto válido de buses.
  */
-async function getNextBuses(busMasCercano, busesLinea, stopNumber, lineNumber, numBuses, routeId = null, identityId = routeId) {
-    let futureData;
-    // Convertir busesLinea a un array
-    let busesArray = Object.values(busesLinea);
-
-    // Filtrar los buses para excluir aquellos con fechaHoraLlegada anterior al busMasCercano
-    busesArray = busesArray.filter(bus => {
-        // Primero, intentamos usar bus.realTime si existe
-        let llegada = bus.realTime && bus.realTime.fechaHoraLlegada ? new Date(bus.realTime.fechaHoraLlegada) : null;
-        // Si bus.realTime.fechaHoraLlegada no existe, usamos bus.scheduled
-        if (!llegada) {
-            llegada = new Date(bus.scheduled.fechaHoraLlegada);
+async function getNextBuses(busMasCercano, busesLinea, stopNumber, lineNumber, numBuses, routeId = null, identityId = routeId, signal = undefined) {
+    const arrival = bus => Date.parse(bus?.realTime?.fechaHoraLlegada || bus?.scheduled?.fechaHoraLlegada);
+    const first = arrival(busMasCercano);
+    if (!Number.isFinite(first)) return [];
+    const candidates = new Map();
+    const collect = rows => {
+        for (const [id, bus] of Object.entries(rows || {})) {
+            const time = arrival(bus);
+            if (Number.isFinite(time) && time > first && id !== String(busMasCercano.trip_id))
+                candidates.set(id + ':' + time, bus);
         }
-
-        // Determinar la fechaHoraLlegada del busMasCercano
-        let fechaHoraLlegadaBusMasCercano = busMasCercano.realTime && busMasCercano.realTime.fechaHoraLlegada ? new Date(busMasCercano.realTime.fechaHoraLlegada) : null;
-        // Si busMasCercano.realTime.fechaHoraLlegada no existe, usamos busMasCercano.scheduled
-        if (!fechaHoraLlegadaBusMasCercano) {
-            fechaHoraLlegadaBusMasCercano = new Date(busMasCercano.scheduled.fechaHoraLlegada);
-        }
-
-        return llegada && llegada > fechaHoraLlegadaBusMasCercano;
-    });
-
-    // Si no hay buses disponibles hoy, buscar en la fecha del llegada de busMasCercano
-    // Excepto si estamos entre las 12 y las 5 de la mañana, que para los buses que
-    // llegan a esa hora, debemos mirar en los datos del día anterior
-    if (busesArray.length === 0) {
-        const busMasCercanoDate = new Date(busMasCercano.scheduled.fechaHoraLlegada);
-        const busMasCercanoHour = busMasCercanoDate.getHours();
-        const hoy = new Date();
-        const currentHour = hoy.getHours();
-        let dateToFetch;
-
-        // Si es madrugada y el busmascercano llega de madrugada
-        // Buscamos en los datos de ayer
-        if (currentHour >= 0 && currentHour < 5 && busMasCercanoHour >= 0 && busMasCercanoHour < 5) {
-            dateToFetch = getYesterdayDate();
-        } else {
-            dateToFetch = getFormattedDate(busMasCercanoDate);
-        }
-
-        const scheduledBusesFuture = await fetchScheduledBuses(stopNumber, lineNumber, dateToFetch, routeId);
-        // Agrupar los datos por trip_id para una mejor búsqueda
-        const combinedData = combineBusData(scheduledBusesFuture || {lineas: []}, lineNumber, identityId);
-        let busesLineaFuture = combinedData[lineNumber];
-        if (busesLineaFuture) {
-            busesArray = Object.values(busesLineaFuture);
-            futureData = true;
-        }
+    };
+    collect(busesLinea);
+    if (candidates.size < numBuses && !signal?.aborted) {
+        const date = new Date(busMasCercano.scheduled?.fechaHoraLlegada || first);
+        const overnight = new Date().getHours() < 5 && date.getHours() < 5 &&
+            date.toDateString() === new Date().toDateString();
+        const serviceDate = overnight ? getYesterdayDate() : getFormattedDate(date);
+        const data = await fetchScheduledBuses(stopNumber, lineNumber, serviceDate, routeId, signal);
+        if (data && !signal?.aborted) collect(combineBusData(data, lineNumber, identityId)[lineNumber]);
     }
-
-    // Si después de buscar en fechas futuras aún no hay buses disponibles, retornar un array vacío
-    if (busesArray.length === 0) {
-        return [];
-    }
-
-    // Ordenar el array por hora de llegada
-    busesArray.sort((a, b) => {
-        const llegadaA = a.realTime && a.realTime.fechaHoraLlegada ? new Date(a.realTime.fechaHoraLlegada) : Infinity;
-        const llegadaB = b.realTime && b.realTime.fechaHoraLlegada ? new Date(b.realTime.fechaHoraLlegada) : Infinity;
-        return llegadaA - llegadaB;
-    });
-
-    let nextBuses;
-    if (futureData) {
-        // FIXME: Si el busMasCercano es realtime de hoy
-        // saca como siguiente el segundo programado del día
-        // siguiente
-        nextBuses = busesArray.slice(1, numBuses + 1);
-    } else {
-        // Encontrar el índice de busMasCercano en el array
-        let indexBusMasCercano;
-        if (busMasCercano && busMasCercano.scheduled) {
-            indexBusMasCercano = busesArray.findIndex(bus => bus.scheduled && bus.scheduled.tripId === busMasCercano.scheduled.tripId);
-        } else {
-            return [];
-        }
-
-        // Seleccionar los 'numBuses' buses siguientes
-        nextBuses = busesArray.slice(indexBusMasCercano + 1, indexBusMasCercano + 1 + numBuses);
-    }
-
-    // Devolver los datos de los buses seleccionados
-    return nextBuses;
+    return [...candidates.values()].sort((a,b) => arrival(a) - arrival(b)).slice(0, numBuses);
 }
 
 /**
@@ -2614,7 +2665,14 @@ function removeAllBusLines() {
 }
 
 // Función para guardar un JSON con todas las paradas
-async function loadBusStops() {
+let discoveryPending = null;
+function loadBusStops() {
+    if (!discoveryPending) {
+        discoveryPending = loadBusStopsOnce().finally(() => { discoveryPending = null; });
+    }
+    return discoveryPending;
+}
+async function loadBusStopsOnce() {
     const cacheKey = 'busStops';
 
     // Usar caché inteligente

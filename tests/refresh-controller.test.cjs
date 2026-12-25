@@ -1,0 +1,174 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const source = fs.readFileSync(__dirname + '/../js/api.js', 'utf8');
+const section = (a,b) => source.slice(source.indexOf(a), source.indexOf(b, source.indexOf(a)));
+function setup() {
+    const storage = {busLines:'[]', fixedStops:'[]'};
+    const calls = [];
+    const context = vm.createContext({
+        AbortController, setTimeout, clearTimeout, console, Date,
+        document:{visibilityState:'visible'},
+        localStorage:{getItem:k => storage[k]},
+        favoriteElementId:l => l.stopNumber + '-' + l.lineNumber,
+        runBusRefresh:(snapshot, generation, controller) => new Promise(resolve => calls.push({snapshot,generation,controller,resolve}))
+    });
+    vm.runInContext(section('const refreshState =', 'async function runBusRefresh('), context);
+    return {context, storage, calls};
+}
+test('joins actual work; changed snapshot aborts old generation; finally does not clear new work', async () => {
+    const {context:c,storage,calls} = setup();
+    storage.busLines = JSON.stringify([{stopNumber:'1',lineNumber:'2'}]);
+    const a = c.updateBusList(), joined = c.updateBusList(true);
+    assert.equal(a, joined);
+    storage.busLines = JSON.stringify([{stopNumber:'1',lineNumber:'3'}]);
+    const b = c.updateBusList();
+    assert.equal(calls[0].controller.signal.aborted, true);
+    calls[0].resolve(); await a;
+    assert.equal(c.updateBusList(), b);
+    calls[1].resolve(); await b;
+    const d = c.updateBusList(); calls[2].resolve(); await d;
+});
+test('hidden cancels and cannot join aborted work; duplicate favorites are reconciled', async () => {
+    const {context:c,storage,calls} = setup();
+    const line = {stopNumber:'1',lineNumber:'2'};
+    storage.busLines = JSON.stringify([line,line]);
+    const a = c.updateBusList();
+    assert.equal(calls[0].snapshot.lines.length, 1);
+    c.cancelBusRefresh(); c.document.visibilityState = 'hidden';
+    await c.updateBusList(); assert.equal(calls.length, 1);
+    c.document.visibilityState = 'visible';
+    const b = c.updateBusList();
+    assert.notEqual(a,b); calls[0].resolve(); calls[1].resolve(); await Promise.all([a,b]);
+});
+test('deadline settles a hung body and aborts its signal', async () => {
+    const {context:c} = setup(); let signal;
+    await assert.rejects(c.withDeadline(s => {signal=s; return new Promise(() => {});}, null, 15));
+    assert.equal(signal.aborted, true);
+});
+test('parent abort cancels immediately and next operation has a fresh signal', async () => {
+    const {context:c} = setup(); const parent = new AbortController();
+    const pending = c.withDeadline(() => new Promise(() => {}), parent.signal, 1000);
+    parent.abort(); await assert.rejects(pending);
+    assert.equal(await c.withDeadline(() => 42, new AbortController().signal, 1000), 42);
+});
+test('listeners belong to the card and survive cleanup of another card', () => {
+    const c = vm.createContext({AbortController, WeakMap});
+    vm.runInContext('const cardListeners = new WeakMap();' + section('function removeExistingEventListeners(', '/**') , c);
+    const a={}, b={}, ownerA=new AbortController(), ownerB=new AbortController();
+    vm.runInContext('globalThis.store = cardListeners',c);
+    c.store.set(a,ownerA); c.store.set(b,ownerB);
+    c.removeExistingEventListeners(a);
+    assert.equal(ownerA.signal.aborted,true); assert.equal(ownerB.signal.aborted,false);
+    c.removeExistingEventListeners(b); assert.equal(ownerB.signal.aborted,true);
+});
+test('short resume recalculates absolute ETA; expired RT uses only future schedule', () => {
+    const classes = new Set(['realtime']);
+    const nodes = {'.tiempo':{}, '.horaLlegada':{}, '.diferencia':{}, '.ocupacion':{removeAttribute() {}}, '.linea':{dataset:{tripId:'x'}}};
+    const card = {dataset:{lineNumber:'2'}, classList:{add:(...v)=>v.forEach(x=>classes.add(x)),
+        remove:(...v)=>v.forEach(x=>classes.delete(x))}, querySelector:k=>nodes[k],
+        removeAttribute() {}};
+    const receipts = new WeakMap();
+    const c = vm.createContext({Date, refreshState:{receipts}, removeExistingEventListeners() {},
+        restoreExpiredCardActions() {}, renderBusDataUnavailable:card=>receipts.delete(card)});
+    vm.runInContext(section('function arrivalReceiptRemaining(', '// El diálogo de avisos'),c);
+    const now=Date.now();
+    receipts.set(card,{realtime:true,received:now-30000,arrival:now+120000,scheduled:now+180000});
+    c.markArrivalFreshness(card);
+    assert.equal(classes.has('realtime'),true);
+    assert.match(nodes['.tiempo'].innerHTML,/min/);
+    receipts.get(card).received=now-180000;
+    c.markArrivalFreshness(card);
+    assert.equal(classes.has('realtime'),false); assert.equal(classes.has('programado'),true);
+    assert.equal(nodes['.linea'].dataset.tripId,undefined);
+    receipts.set(card,{realtime:true,received:now-180000,arrival:now+120000,scheduled:now-1000});
+    c.markArrivalFreshness(card); assert.equal(receipts.has(card),false);
+    c.markArrivalFreshness(card); assert.equal(receipts.has(card),false);
+});
+test('repeated listener binding yields one map action after another card is removed', () => {
+    let opens=0;
+    const c=vm.createContext({AbortController, WeakMap, setTimeout:()=>0,
+        openTripMap:()=>opens++, scrollToElement() {}});
+    vm.runInContext('const cardListeners = new WeakMap();' +
+        section('function removeExistingEventListeners(', '/**') +
+        section('function addEventListeners(', '/**\n * Combina los datos'),c);
+    function card() {
+        const el=new EventTarget();
+        el.querySelector=()=>null;
+        el.firstElementChild={getAttribute:k=>k==='data-trip-id'?'123':null};
+        el.classList={add() {},remove() {}};
+        return el;
+    }
+    const a=card(), b=card();
+    const data={parada:[{parada:'P'}],lineas:[]};
+    for(let i=0;i<5;i++){c.addEventListeners(a,data,'2','1'); c.addEventListeners(b,data,'3','1');}
+    c.removeExistingEventListeners(a);
+    b.dispatchEvent(new Event('click')); assert.equal(opens,1);
+    a.dispatchEvent(new Event('click')); assert.equal(opens,1);
+});
+test('network timeout covers response body and parent cancellation', async () => {
+    const c=vm.createContext({AbortController, setTimeout:(fn)=>setTimeout(fn,15), clearTimeout,
+        fetch:async (_, {signal})=>({ok:true,status:200,json:()=>new Promise((_,reject)=>
+            signal.addEventListener('abort',()=>reject(Error('body aborted')), {once:true}))})});
+    vm.runInContext(section('async function boundedFetch(', '// Function to handle API calls'),c);
+    const response=await c.boundedFetch('/local');
+    await assert.rejects(response.json(), /body aborted/);
+    const parent=new AbortController();
+    const second=await c.boundedFetch('/local',parent.signal);
+    const body=second.json(); parent.abort();
+    await assert.rejects(body,/body aborted/);
+});
+test('timer restart clears alignment and interval; hidden ticks stay silent', () => {
+    const utils=fs.readFileSync(__dirname+'/../js/utils.js','utf8');
+    const a=utils.indexOf('function pausarIntervalo('), b=utils.indexOf('function displayGlobalAlertsBanner',a);
+    let id=0, calls=0;
+    const timeouts=new Map(), intervals=new Map();
+    const c=vm.createContext({document:{visibilityState:'visible'}, Date,
+        setTimeout:fn=>{timeouts.set(++id,fn);return id;}, clearTimeout:i=>timeouts.delete(i),
+        setInterval:fn=>{intervals.set(++id,fn);return id;}, clearInterval:i=>intervals.delete(i)});
+    vm.runInContext('let intervalId, alignmentTimeout, refreshPaused=false;' + utils.slice(a,b),c);
+    c.iniciarIntervalo(()=>calls++); c.iniciarIntervalo(()=>calls++);
+    assert.equal(timeouts.size,1);
+    [...timeouts.values()][0](); assert.equal(calls,1); assert.equal(intervals.size,1);
+    c.document.visibilityState='hidden'; [...intervals.values()][0](); assert.equal(calls,1);
+    c.pausarIntervalo(); assert.equal(intervals.size,0);
+    c.iniciarIntervalo(()=>calls++); assert.equal(intervals.size,0);
+});
+test('a missing arrival defers date probes until the primary queue is finished', async () => {
+    class Noon extends Date { constructor(...args) { super(...(args.length ? args : ['2026-12-25T12:00:00'])); } }
+    let probes=0, notified=0;
+    const c=vm.createContext({Date:Noon, getYesterdayDate:()=>'', fetchScheduledBuses:()=>{probes++;}});
+    vm.runInContext(section('async function elegirBusMasCercano(', '/**'),c);
+    const result=await c.elegirBusMasCercano({},'1','2',null,null,undefined,()=>notified++,true);
+    assert.equal(result.pendingFuture,true); assert.equal(probes,0); assert.equal(notified,1);
+});
+test('delayed rendering uses the original receipt deadline', () => {
+    class Clock extends Date { static now() { return 1000000; } }
+    const c=vm.createContext({Date:Clock});
+    vm.runInContext(section('function arrivalReceiptRemaining(', 'function markArrivalFreshness('),c);
+    assert.equal(c.arrivalReceiptRemaining(915000,1200000),5000);
+    assert.equal(c.arrivalReceiptRemaining(900000,1200000),0);
+    assert.equal(c.arrivalReceiptRemaining(990000,1003000),3000);
+    assert.equal(c.arrivalReceiptRemaining(NaN,1200000),0);
+});
+test('status allows a slow response without an early fallback', async () => {
+    let timer, delay, finish, calls=0, elapsed=0;
+    const c=vm.createContext({AbortController, console,
+        setTimeout:(fn,ms)=>{timer=fn;delay=ms;return 1;},clearTimeout:()=>{},
+        fetch:(_, {signal})=>{calls++;return new Promise((resolve,reject)=>{
+            finish=()=>resolve({ok:true,status:200,json:async()=>({ok:true})});
+            signal.addEventListener('abort',()=>reject(Error('aborted')));
+        });}, apiEndPoint:'primary',fallbackApiEndPoint:'fallback',canUseFallback:()=>true});
+    vm.runInContext(section('async function boundedFetch(', 'let busStops ='),c);
+    const pending=c.fetchApiStatus();
+    assert.equal(delay,20000);
+    const advance=ms=>{elapsed+=ms;if(elapsed>=delay) timer();};
+    advance(4500);
+    advance(12000);
+    assert.equal(calls,1);
+    finish();
+    assert.equal((await pending).ok,true);
+    assert.equal(calls,1);
+    assert.equal(typeof timer,'function');
+});

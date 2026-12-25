@@ -1,5 +1,7 @@
 // Declaración global de intervalId
 let intervalId;
+let alignmentTimeout;
+let refreshPaused = false;
 
 // Listado de ids de diálogos de la app
 const dialogIds = [
@@ -167,8 +169,6 @@ async function createInfoPanel(busesProximos, stopNumber, lineNumber, trackingBu
     // Añadimos el HTML a infoPanel
     infoPanel.insertAdjacentHTML('beforeend', innerHTML);
 
-    // Añadimos infoPanel al DOM
-    document.body.appendChild(infoPanel);
     // Evitamos que se propagen otros click sobre infoPanel
     infoPanel.addEventListener('click', function(event) {
         event.stopPropagation();
@@ -199,6 +199,7 @@ async function createInfoPanel(busesProximos, stopNumber, lineNumber, trackingBu
                 let ocupacionClass = null;
                 let ocupacionDescription = 'Sin datos de ocupación';
                 let busInfo = await fetchBusInfo(tripId);
+                if (!panel.isConnected || !busElement.isConnected) return;
                 if (busInfo) {
                     ocupacion = busInfo.ocupacion ? busInfo.ocupacion : null;
                 }
@@ -384,11 +385,10 @@ function updateStopName(stopElement, newName, stopGeo) {
 
             nameElement.insertAdjacentElement('afterend', mapIconElement);
 
-            mapIconElement.addEventListener('click', function(event) {
-                // Prevenir la acción por defecto del enlace
+            mapIconElement.onclick = function(event) {
                 event.preventDefault();
                 showRouteToDestination(stopName, stopGeo.y, stopGeo.x, null, null, true);
-            });
+            };
         } else {
             // Si ya existe, actualizar solo el evento click
             mapIconElement.onclick = function(event) {
@@ -568,7 +568,7 @@ function createMostrarHorarios(stopId, stopElement, horariosBox) {
         history.pushState(dialogState, `Horarios para la parada ${dialogState.stopNumber}`, `#/horarios/${dialogState.stopNumber}`);
         trackCurrentUrl();
         hideLoadingSpinner();
-        clearInterval(intervalId);
+        pausarIntervalo();
     });
 }
 
@@ -766,19 +766,25 @@ function showSuccessPopUp(message, elementId = null) {
     }, 2000); // ocultar después de 2 segundos
 }
 
-function iniciarIntervalo(updateBusList) {
-    // Hacemos coincidir el intervalo con el inicio de cada minuto
-    let ahora = new Date();
-    // Calcula cuántos segundos han pasado desde el inicio del minuto actual
-    let segundos = ahora.getSeconds();
-    // Calcula cuánto tiempo queda hasta el próximo intervalo de 30 segundos
-    let tiempoHastaProximoIntervalo = segundos < 30 ? 30 - segundos : 60 - segundos;
-
-    // Establece un temporizador para iniciar el intervalo
-    setTimeout(function() {
-        // Inicia el intervalo
-        intervalId = setInterval(updateBusList, 30000);
-    }, tiempoHastaProximoIntervalo * 1000);
+function pausarIntervalo() {
+    clearTimeout(alignmentTimeout);
+    clearInterval(intervalId);
+    alignmentTimeout = intervalId = null;
+    refreshPaused = true;
+}
+function iniciarIntervalo(callback) {
+    pausarIntervalo();
+    refreshPaused = false;
+    if (document.visibilityState === 'hidden') return;
+    const delay = 30000 - Date.now() % 30000;
+    alignmentTimeout = setTimeout(() => {
+        alignmentTimeout = null;
+        if (document.visibilityState === 'hidden' || refreshPaused) return;
+        callback();
+        intervalId = setInterval(() => {
+            if (document.visibilityState !== 'hidden' && !refreshPaused) callback();
+        }, 30000);
+    }, delay);
 }
 
 function displayGlobalAlertsBanner(alerts) {
@@ -1829,7 +1835,7 @@ async function handleRoute() {
                             horariosBox.innerHTML = horariosElement.innerHTML;
                             horariosBox.style.display = 'block';
                             horariosBox.scrollTo(0, 0);
-                            clearInterval(intervalId);
+                            pausarIntervalo();
                         }
                     } catch (error) {
                         console.error('Error al cargar los horarios de la parada:', error);
