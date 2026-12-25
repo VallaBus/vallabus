@@ -1263,12 +1263,12 @@ async function runBusRefresh({lines, fixed}, generation, controller) {
     });
     document.querySelectorAll('.stop-block').forEach(el => {
         if (!stops[el.id]) {
-            el.querySelectorAll('.line-info').forEach(removeExistingEventListeners);
+            el.querySelectorAll('.line-info').forEach(card => { clearNextPanelLiveness(card); removeExistingEventListeners(card); });
             el.remove();
         } else {
             const wanted = new Set(stops[el.id].map(favoriteElementId));
             el.querySelectorAll('.line-info').forEach(card => {
-                if (!wanted.has(card.id)) { removeExistingEventListeners(card); card.remove(); }
+                if (!wanted.has(card.id)) { clearNextPanelLiveness(card); removeExistingEventListeners(card); card.remove(); }
             });
         }
     });
@@ -1709,6 +1709,7 @@ function setCardVehicleSnapshot(card,record) {
 // A detached scheduled card can outlive its vehicle observation while a
 // separate unlinked ETA is shown. Restoring it cannot revive expired icons.
 function restoreVehicleOnObservedFallback(card) {
+    expireNextPanelRows(card);
     const record=vehicleSnapshots.get(card);
     if (record && record.expires>Date.now() &&
         String(card.querySelector('.linea')?.dataset.tripId)===record.tripId) {
@@ -1718,7 +1719,81 @@ function restoreVehicleOnObservedFallback(card) {
         paintCardVehicle(card,null);
     }
 }
+// Live rows in the expanded list have their own receipt deadline, even
+// when the selected main card is programmed. No network or polling.
+const nextPanelLiveness = new WeakMap();
+function nextRowRealtimeRemaining(received, realtime, now = Date.now()) {
+    if (!realtime) return 0;
+    const sourceReceived = realtime.receivedAt == null ? received : Date.parse(realtime.receivedAt);
+    if (!Number.isFinite(sourceReceived) || sourceReceived > now) return 0;
+    return arrivalReceiptRemaining(Math.min(received, sourceReceived), Date.parse(realtime.fechaHoraLlegada), now);
+}
+function clearNextPanelLiveness(card) {
+    const record = nextPanelLiveness.get(card);
+    if (record) clearTimeout(record.timer);
+    nextPanelLiveness.delete(card);
+}
+function bindNextPanelLiveness(card, container, buses, received) {
+    clearNextPanelLiveness(card);
+    if (!container) return;
+    const rows = new Map();
+    for (const bus of buses || []) {
+        const id = busIdentity(bus.realTime?.tripId || bus.scheduled?.tripId);
+        if (!id) continue;
+        rows.set(id, {bus, arrival:Date.parse(bus.realTime?.fechaHoraLlegada || bus.scheduled?.fechaHoraLlegada)});
+    }
+    const record = {container, rows, received, timer:null};
+    nextPanelLiveness.set(card, record);
+    expireNextPanelRows(card);
+}
+function expireNextPanelRows(card, now = Date.now()) {
+    const record = nextPanelLiveness.get(card);
+    if (!record) return;
+    clearTimeout(record.timer);
+    if (!card.isConnected) { clearNextPanelLiveness(card); return; }
+    // A previous generation can still own the exact visible list while a new
+    // refresh is pending. Expire only that DOM, never a new/observed list.
+    const container = record.container;
+    if (!container.isConnected || card.querySelector('.proximos-buses') !== container) return;
+    let next = Infinity, changed = false;
+    for (const li of container.querySelectorAll('li')) {
+        const id = li.dataset.tripId;
+        const row = record.rows.get(id);
+        if (!row?.bus.realTime) continue;
+        const remaining = nextRowRealtimeRemaining(record.received, row.bus.realTime, now);
+        if (remaining > 0) { next = Math.min(next, remaining); continue; }
+        changed = true;
+        const scheduled = row.bus.scheduled;
+        const arrival = Date.parse(scheduled?.fechaHoraLlegada);
+        if (!scheduled || busIdentity(scheduled.tripId) !== id || !Number.isFinite(arrival) || arrival <= now) {
+            li.remove(); record.rows.delete(id); continue;
+        }
+        // Keep only the verified scheduled fallback for this exact trip.
+        // Recreate its old display structure without retaining live occupancy.
+        const span = document.createElement('span');
+        span.className = 'programado';
+        const hour = document.createElement('strong');
+        hour.textContent = new Date(arrival).toLocaleString('es-ES', {hour:'2-digit', minute:'2-digit', hour12:false});
+        const details = document.createElement('div');
+        const occupancy = document.createElement('span');
+        occupancy.className = 'ocupacion'; occupancy.dataset.tripId = id;
+        details.append(occupancy, document.createTextNode(scheduled.destino || ''));
+        span.append(hour, details);
+        li.replaceChildren(span);
+        row.bus = {...row.bus, realTime:null}; row.arrival = arrival;
+    }
+    if (changed) {
+        const list = container.querySelector('ul');
+        if (list) [...list.children].sort((a,b) =>
+            (record.rows.get(a.dataset.tripId)?.arrival ?? Infinity) - (record.rows.get(b.dataset.tripId)?.arrival ?? Infinity))
+            .forEach(li => list.appendChild(li));
+    }
+    if (Number.isFinite(next)) record.timer = setTimeout(() => {
+        if (nextPanelLiveness.get(card) === record) expireNextPanelRows(card);
+    }, Math.max(1,next));
+}
 function markArrivalFreshness(card) {
+    expireNextPanelRows(card);
     if (observedCards.has(card) && paintIndependentArrival(card)) return;
     const receipt = refreshState.receipts.get(card);
     if (!receipt) return;
@@ -1733,6 +1808,7 @@ function markArrivalFreshness(card) {
             // Discard live vehicle actions and occupancy with the expired observation.
             clearCardVehicleSnapshot(card);
             removeExistingEventListeners(card);
+            clearNextPanelLiveness(card);
             card.querySelector('.additional-info-panel')?.remove();
             const vehicle = card.querySelector('.linea');
             if (vehicle) {
@@ -1980,6 +2056,7 @@ function updateLineAlerts(lineNumber, alerts) {
  * @throws {Error} Si no se puede recuperar los datos del API.
  */
 function renderBusDataUnavailable(lineItem, lineNumber, alertIcon = '', message = 'Sin datos ahora') {
+    clearNextPanelLiveness(lineItem);
     clearCardVehicleSnapshot(lineItem);
     refreshState.receipts.delete(lineItem);
     removeExistingEventListeners(lineItem);
@@ -2032,7 +2109,7 @@ async function fetchBusTime(stopNumber, lineNumber, lineItem, allAlerts, routeId
         received = receivedAt ?? Date.now();
         if (!valid()) return;
         alertIcon = lineAlertsByLine.has(String(lineNumber)) ? '⚠️' : '';
-        const panelWasOpen = !!lineItem.querySelector('.additional-info-panel.open');
+        let panelWasOpen = !!lineItem.querySelector('.additional-info-panel.open');
         lineItem.classList.remove('no-data', 'refresh-pending', 'refresh-stale');
         lineItem.removeAttribute('title');
 
@@ -2088,6 +2165,9 @@ async function fetchBusTime(stopNumber, lineNumber, lineItem, allAlerts, routeId
             }
 
             if (busMasCercano) {
+                // The user may have toggled the panel while future dates were resolving.
+                panelWasOpen = !!lineItem.querySelector('.additional-info-panel.open') ||
+                    (panelWasOpen && !lineItem.querySelector('.additional-info-panel'));
                 lineItem.classList.remove('no-data');
                 let horaLlegada, tiempoRestante, diferencia, futureDate;
                 const tripId = busMasCercano.trip_id;
@@ -2347,14 +2427,20 @@ async function fetchBusTime(stopNumber, lineNumber, lineItem, allAlerts, routeId
         addEventListeners(lineItem, { ...scheduledData, lineas: selectedRows }, lineNumber, stopNumber, busMasCercano?.route);
 
         lineItem.classList.remove('skeleton', 'skeleton-text');
-        const initialPanel = await createInfoPanel([], stopNumber, lineNumber, busMasCercano, routeId);
+        const initialBuses = knownNextBuses(busMasCercano, busesLinea, lineNumber, 2, effectiveRouteId, received);
+        const initialPanel = await createInfoPanel(initialBuses, stopNumber, lineNumber, busMasCercano, routeId);
         if (!valid()) return;
-        if (panelWasOpen) initialPanel.classList.add('open');
+        if (panelWasOpen) {
+            initialPanel.classList.add('open');
+            const arrow = initialPanel.querySelector('.arrow-button');
+            if (arrow) arrow.style.backgroundImage = "url('img/arrow-left-light.png')";
+        }
         if (!hasDisplayedObservation(lineItem)) lineItem.appendChild(initialPanel);
         else {
             const record = observedCards.get(lineItem);
             if (record?.fallback) record.fallback.nodes.push(initialPanel);
         }
+        bindNextPanelLiveness(lineItem, initialPanel.querySelector('.proximos-buses'), initialBuses, received);
         if (observedCards.has(lineItem)) paintIndependentArrival(lineItem);
         const auxiliaryValid = () => currentCard(lineItem, generation);
         refreshState.active?.auxiliary.push(async auxSignal => {
@@ -2375,17 +2461,28 @@ async function fetchBusTime(stopNumber, lineNumber, lineItem, allAlerts, routeId
                 // On an unavailable request preserve any still-valid matching
                 // snapshot; its own timer, not a refresh, ends freshness.
             }
-            let buses = [];
+            let buses = initialBuses;
             try {
                 if (busMasCercano && busesLinea)
-                    buses = await getNextBuses(busMasCercano, busesLinea, stopNumber, lineNumber, 2, routeId, effectiveRouteId, auxSignal);
+                    buses = await getNextBuses(busMasCercano, busesLinea, stopNumber, lineNumber, 2, routeId, effectiveRouteId, auxSignal, received);
             } catch (_) {}
             if (!auxiliaryValid() || auxSignal.aborted || hasDisplayedObservation(lineItem)) return;
             const panel = await createInfoPanel(buses, stopNumber, lineNumber, busMasCercano, routeId);
             if (auxiliaryValid() && !auxSignal.aborted && !hasDisplayedObservation(lineItem)) {
                 const existing = lineItem.querySelector('.additional-info-panel');
-                if (existing && !existing.classList.contains('open')) existing.replaceWith(panel);
-                else if (!existing) lineItem.appendChild(panel);
+                if (existing) {
+                    // Updating the rows must not close an open panel, replace its
+                    // arrow/follow action or leave the empty initial placeholder.
+                    const oldRows = existing.querySelector('.proximos-buses');
+                    const nextRows = panel.querySelector('.proximos-buses');
+                    if (oldRows && nextRows && nextPanelRowsKey(oldRows) !== nextPanelRowsKey(nextRows)) {
+                        oldRows.replaceWith(nextRows);
+                        bindNextPanelLiveness(lineItem, nextRows, buses, received);
+                    } else expireNextPanelRows(lineItem);
+                } else {
+                    lineItem.appendChild(panel);
+                    bindNextPanelLiveness(lineItem, panel.querySelector('.proximos-buses'), buses, received);
+                }
             }
         });
     } catch (error) {
@@ -2819,28 +2916,63 @@ async function elegirBusMasCercano(buses, stopNumber, lineNumber, routeId = null
  * 
  * @throws {Error} Si no se proporciona un objeto válido de buses.
  */
-async function getNextBuses(busMasCercano, busesLinea, stopNumber, lineNumber, numBuses, routeId = null, identityId = routeId, signal = undefined) {
+function nextPanelRowsKey(container) {
+    // Ignore occupancy-only changes, which are fetched separately on expansion.
+    return JSON.stringify([...container.querySelectorAll('li')].map(li => {
+        const clone = li.cloneNode(true);
+        clone.querySelectorAll('.ocupacion').forEach(node => node.remove());
+        return [clone.dataset.tripId, clone.firstElementChild?.className, clone.textContent.trim()];
+    }));
+}
+function knownNextBuses(busMasCercano, busesLinea, lineNumber, numBuses, identityId, received, additionalRows = null, now = Date.now()) {
     const arrival = bus => Date.parse(bus?.realTime?.fechaHoraLlegada || bus?.scheduled?.fechaHoraLlegada);
     const first = arrival(busMasCercano);
     if (!Number.isFinite(first)) return [];
     const candidates = new Map();
-    const collect = rows => {
-        for (const [id, bus] of Object.entries(rows || {})) {
+    const collect = (rows, dated = false) => {
+        for (const [id, source] of Object.entries(rows || {})) {
+            // The expiry record and DOM must describe exactly the same trip.
+            if (!source || busIdentity(id) !== id) continue;
+            const exact = tripId => busIdentity(tripId) === id && String(tripId) === id;
+            const scheduled = exact(source.scheduled?.tripId) ? source.scheduled : null;
+            const realTime = exact(source.realTime?.tripId) && !dated &&
+                nextRowRealtimeRemaining(received, source.realTime, now) ? source.realTime : null;
+            if (!scheduled && !realTime) continue;
+            const bus = {...source, scheduled, realTime};
             const time = arrival(bus);
-            if (Number.isFinite(time) && time > first && id !== String(busMasCercano.trip_id))
-                candidates.set(id + ':' + time, bus);
+            if (Number.isFinite(time) && time > first && time > now && id !== String(busMasCercano.trip_id)) {
+                const previous = candidates.get(id);
+                // A dated static row must not replace an already valid realtime
+                // row for the same trip, nor appear a second time.
+                if (!previous?.realTime || bus.realTime) candidates.set(id, bus);
+            }
         }
     };
     collect(busesLinea);
-    if (candidates.size < numBuses && !signal?.aborted) {
+    // Future-date selection already returned the exact route with the full
+    // service-day timetable. Reuse it instead of rendering an empty panel.
+    if (busMasCercano.route) {
+        const isFutureDate = new Date(first).toDateString() !== new Date(now).toDateString();
+        collect(combineBusData({lineas:[busMasCercano.route]}, lineNumber, identityId)[lineNumber], isFutureDate);
+    }
+    collect(additionalRows, true);
+    return [...candidates.values()].sort((a,b) => arrival(a) - arrival(b)).slice(0, numBuses);
+}
+async function getNextBuses(busMasCercano, busesLinea, stopNumber, lineNumber, numBuses, routeId = null, identityId = routeId, signal = undefined, received = Date.now()) {
+    const first = Date.parse(busMasCercano?.realTime?.fechaHoraLlegada || busMasCercano?.scheduled?.fechaHoraLlegada);
+    if (!Number.isFinite(first)) return [];
+    let candidates = knownNextBuses(busMasCercano, busesLinea, lineNumber, numBuses, identityId, received);
+    if (candidates.length < numBuses && !signal?.aborted) {
         const date = new Date(busMasCercano.scheduled?.fechaHoraLlegada || first);
         const overnight = new Date().getHours() < 5 && date.getHours() < 5 &&
             date.toDateString() === new Date().toDateString();
         const serviceDate = overnight ? getYesterdayDate() : getFormattedDate(date);
         const data = await fetchScheduledBuses(stopNumber, lineNumber, serviceDate, routeId, signal);
-        if (data && !signal?.aborted) collect(combineBusData(data, lineNumber, identityId)[lineNumber]);
+        if (data && !signal?.aborted)
+            candidates = knownNextBuses(busMasCercano, busesLinea, lineNumber, numBuses, identityId, received,
+                combineBusData(data, lineNumber, identityId)[lineNumber]);
     }
-    return [...candidates.values()].sort((a,b) => arrival(a) - arrival(b)).slice(0, numBuses);
+    return candidates;
 }
 
 /**

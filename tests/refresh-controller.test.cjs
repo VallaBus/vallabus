@@ -193,3 +193,59 @@ test('favorite stop heading uses exact loaded municipality and leaves other IDs/
     assert.equal(c.favoriteStopDisplayName('634','C/ CIGÜEÑA'),'C/ CIGÜEÑA');
     assert.equal(c.favoriteStopDisplayName('another','Nombre antiguo'),'Nombre antiguo');
 });
+
+test('known future panel uses already selected exact dated route, with no duplicate trips or expired real time', () => {
+    const c=vm.createContext({Date,arrivalReceiptRemaining:(r,a,n)=>Math.max(0,Math.min(r+90000,a)-n),
+        selectRouteRows:(data,code,id)=>data.lineas.filter(r=>r.lineaId===id)});
+    vm.runInContext(section('function combineBusData(', '/**'),c);
+    vm.runInContext(section('function busIdentity(', '// Distinguish an authoritative'),c);
+    vm.runInContext(section('function nextRowRealtimeRemaining(', 'function clearNextPanelLiveness('),c);
+    vm.runInContext(section('function knownNextBuses(', '/**'),c);
+    const now=Date.parse('2026-12-25T23:50:00+01:00');
+    const scheduled=(trip_id,fechaHoraLlegada,destino='VALLADOLID')=>({trip_id,fechaHoraLlegada,destino});
+    const route={linea:'M28',lineaId:'exact',horarios:[
+        scheduled('first','2026-12-26T08:50:00+01:00'),
+        scheduled('second','2026-12-26T09:50:00+01:00'),
+        scheduled('third','2026-12-26T10:50:00+01:00')],realtime:[]};
+    const selected={trip_id:'first',route,scheduled:{fechaHoraLlegada:route.horarios[0].fechaHoraLlegada}};
+    let rows=c.knownNextBuses(selected,{},'M28',2,'exact',now,null,now);
+    assert.deepEqual(JSON.parse(JSON.stringify(rows.map(r=>r.scheduled.tripId))),['second','third']);
+    assert.equal(c.knownNextBuses(selected,{},'M28',2,'other',now,null,now).length,0);
+    const realtimeRow={scheduled:{tripId:'second',fechaHoraLlegada:'2026-12-26T09:50:00+01:00'},
+        realTime:{tripId:'second',fechaHoraLlegada:'2026-12-26T09:55:00+01:00'}};
+    rows=c.knownNextBuses(selected,{second:realtimeRow},'M28',2,'exact',now-91000,null,now);
+    assert.equal(rows.length,2);
+    assert.equal(rows[0].realTime,null);
+    assert.equal(rows[0].scheduled.tripId,'second');
+});
+
+test('next RT row expires at original/browser or source receipt plus 90s, or its own ETA, whichever comes first', () => {
+    const c=vm.createContext({Date,arrivalReceiptRemaining:(r,a,n)=>Math.max(0,Math.min(r+90000,a)-n)});
+    vm.runInContext(section('function nextRowRealtimeRemaining(', 'function clearNextPanelLiveness('),c);
+    const now=Date.parse('2026-12-25T23:50:00Z');
+    const rt={fechaHoraLlegada:new Date(now+120000).toISOString()};
+    assert.equal(c.nextRowRealtimeRemaining(now-89000,rt,now),1000);
+    assert.equal(c.nextRowRealtimeRemaining(now-91000,rt,now),0);
+    assert.equal(c.nextRowRealtimeRemaining(now, {...rt,receivedAt:new Date(now-91000).toISOString()},now),0);
+    assert.equal(c.nextRowRealtimeRemaining(now,{fechaHoraLlegada:new Date(now+3000).toISOString()},now),3000);
+    assert.equal(c.nextRowRealtimeRemaining(now,{...rt,receivedAt:'bad'},now),0);
+});
+
+test('next panel rejects missing/mismatched IDs and only falls back to an exact scheduled trip', () => {
+    const c=vm.createContext({Date,arrivalReceiptRemaining:(r,a,n)=>Math.max(0,Math.min(r+90000,a)-n)});
+    vm.runInContext(section('function busIdentity(', '// Distinguish an authoritative'),c);
+    vm.runInContext(section('function nextRowRealtimeRemaining(', 'function clearNextPanelLiveness('),c);
+    vm.runInContext(section('function knownNextBuses(', '/**'),c);
+    const now=Date.parse('2026-12-25T13:00:00Z');
+    const scheduled={tripId:'valid',fechaHoraLlegada:new Date(now+600000).toISOString()};
+    const live=tripId=>({tripId,fechaHoraLlegada:new Date(now+660000).toISOString()});
+    const rows=c.knownNextBuses({trip_id:'first',scheduled:{fechaHoraLlegada:new Date(now+10000).toISOString()}},
+        {undefined:{realTime:live('undefined')},null:{realTime:live(null)},wrong:{realTime:live('another')},
+        valid:{scheduled,realTime:live('another')},live:{scheduled:{...scheduled,tripId:'different'},realTime:live('live')}},
+        'M28',10,'route',now,null,now);
+    assert.equal(rows.length,2);
+    assert.equal(rows[0].scheduled.tripId,'valid');
+    assert.equal(rows[0].realTime,null);
+    assert.equal(rows[1].scheduled,null);
+    assert.equal(rows[1].realTime.tripId,'live');
+});
