@@ -70,8 +70,8 @@ test('short resume recalculates absolute ETA; expired RT uses only future schedu
         remove:(...v)=>v.forEach(x=>classes.delete(x))}, querySelector:k=>nodes[k],
         removeAttribute() {}};
     const receipts = new WeakMap();
-    const c = vm.createContext({Date, refreshState:{receipts}, removeExistingEventListeners() {},
-        restoreExpiredCardActions() {}, renderBusDataUnavailable:card=>receipts.delete(card)});
+    const c = vm.createContext({Date, clearTimeout(){}, refreshState:{receipts}, removeExistingEventListeners() {},
+        clearCardVehicleSnapshot() {}, restoreExpiredCardActions() {}, renderBusDataUnavailable:card=>receipts.delete(card)});
     vm.runInContext(section('function arrivalReceiptRemaining(', '// El diálogo de avisos'),c);
     const now=Date.now();
     receipts.set(card,{realtime:true,received:now-30000,arrival:now+120000,scheduled:now+180000});

@@ -288,37 +288,42 @@ async function getStopLines(stopId, signal = undefined) {
         return null;
     }
 }
-// Obtener ocupación de un vehículo
-async function fetchBusInfo(tripId, signal = undefined) {
+// Keep the same occupancy vocabulary/icons in the card and expanded panel.
+const BUS_OCCUPANCY_LABELS = {no:'Sin datos de ocupación',empty:'Todos los asientos están libres',
+    many:'Hay bastantes asientos libres',few:'Hay pocos asientos libres',
+    standing:'No hay asientos, solo de pie',crushed:'No hay casi hueco libre',
+    full:'Bus lleno, no hay sitios',not:'Bus lleno, no admite más personas'};
+function normalizeBusOccupancy(value) {
+    if (typeof value !== 'string') return null;
+    const status = value.split('_')[0].replace(/"/g,'').trim().toLowerCase();
+    return Object.hasOwn(BUS_OCCUPANCY_LABELS,status) ? status : null;
+}
+function busIdentity(value) {
+    if (value == null) return null;
+    const id = String(value).trim();
+    return id && !['null','undefined'].includes(id.toLowerCase()) ? id : null;
+}
+// Distinguish an authoritative empty response from an unavailable request.
+async function fetchBusInfoResult(tripId, signal = undefined) {
     try {
-        const response = await fetchApi(`/v2/busPosition/${tripId}`, true, signal);
-        // Si no hay datos los dejamos como null
-        if (!response.ok) {
-            console.log('Error al consultar el API');
-            return null;
-        }
-        else {
-            // Devolvemos una versión simplificada del estado
-            // primera palabra en minúscula
-            const data = await response.json();
-            let busInfo = data[0];
-
-            if (data && data.length && data[0].ocupacion) {
-                const occupancyStatus = data[0].ocupacion;
-                busInfo.ocupacion = occupancyStatus.split('_')[0].replace(/"/g, '').toLowerCase();
-            }
-
-            if (busInfo) {
-                return busInfo;
-            }
-            else {
-                return null;
-            }
-        }
+        const response = await fetchApi('/v2/busPosition/' + encodeURIComponent(tripId),true,signal);
+        if (!response.ok) return {status:'error'};
+        const data = await response.json();
+        if (!Array.isArray(data)) return {status:'error'};
+        if (!data.length) return {status:'absent'};
+        const info = data[0];
+        if (!info || typeof info !== 'object') return {status:'error'};
+        const ids = [info.tripId,info.trip_id].filter(id=>id!=null);
+        if (ids.some(id=>String(id)!==String(tripId))) return {status:'absent'};
+        return {status:'ok',info:{...info,ocupacion:normalizeBusOccupancy(info.ocupacion)},received:Date.now()};
     } catch (error) {
-        console.error('Error al recuperar info del bus:', error);
-        return null; // Devuelve null en caso de error
+        if (!signal?.aborted) console.error('Error al recuperar info del bus:',error);
+        return {status:'error'};
     }
+}
+async function fetchBusInfo(tripId, signal = undefined) {
+    const result = await fetchBusInfoResult(tripId,signal);
+    return result.status==='ok' ? result.info : null;
 }
 
 // Obtener todas los avisos y alertas
@@ -1412,6 +1417,69 @@ function arrivalReceiptRemaining(received, arrival, now = Date.now()) {
     if (!Number.isFinite(received) || !Number.isFinite(arrival)) return 0;
     return Math.max(0, Math.min(received + 90000, arrival) - now);
 }
+// A short-lived observation belongs only to one exact card/trip/vehicle.
+const vehicleSnapshots = new WeakMap();
+const vehicleSnapshotTimers = new WeakMap();
+function vehicleObservationExpiry(info,received,now=Date.now()) {
+    if (!Number.isFinite(received) || received > now) return 0;
+    let expires=received+90000;
+    if (info?.receivedAt != null) {
+        const source=Date.parse(info.receivedAt);
+        if (!Number.isFinite(source) || source>now) return 0;
+        expires=Math.min(expires,source+90000);
+    }
+    if (info?.timestamp != null) {
+        const seconds=Number(info.timestamp);
+        if (!Number.isFinite(seconds)||seconds<=0||seconds*1000>now) return 0;
+        expires=Math.min(expires,seconds*1000+90000);
+    }
+    return expires>now?expires:0;
+}
+function selectedCardVehicle(previous,tripId,realtime,received,now=Date.now()) {
+    // Some schedule rows have a placeholder realtime object with null ETA.
+    // That is not a current vehicle observation and must not suppress the
+    // existing position lookup for an otherwise scheduled trip.
+    if (!tripId || !realtime || String(realtime.tripId)!==String(tripId) ||
+        !(Date.parse(realtime.fechaHoraLlegada)>now)) return {record:null,explicit:false};
+    const expires=vehicleObservationExpiry(realtime,received,now);
+    if (!expires) return {record:null,explicit:false};
+    const vehicleId=busIdentity(realtime.vehicleId),matricula=busIdentity(realtime.matricula);
+    const explicit=realtime.ocupacion!==undefined;
+    if (!explicit && previous?.tripId===String(tripId) && previous.vehicleId && vehicleId===previous.vehicleId &&
+        previous.expires>now && (!matricula||!previous.matricula||matricula===previous.matricula))
+        return {record:previous,explicit:false}; // Never renew original receipt.
+    return {record:{tripId:String(tripId),vehicleId,matricula,ocupacion:normalizeBusOccupancy(realtime.ocupacion),expires},explicit};
+}
+function paintCardVehicle(card,record) {
+    const line=card.querySelector('.linea'),occupancy=card.querySelector('.ocupacion');
+    if (!line || (record&&String(line.dataset.tripId)!==record.tripId)) return;
+    if (occupancy) {
+        const status=record?.ocupacion;
+        occupancy.className='ocupacion'+(status?' '+status:' null');
+        occupancy.textContent=occupancy.title=BUS_OCCUPANCY_LABELS[status]||BUS_OCCUPANCY_LABELS.no;
+    }
+    if (record?.vehicleId) line.dataset.vehicleId=record.vehicleId;
+    else delete line.dataset.vehicleId;
+    if (record?.matricula) line.dataset.matricula=cleanMatricula(record.matricula);
+    else delete line.dataset.matricula;
+}
+function clearCardVehicleSnapshot(card) {
+    clearTimeout(vehicleSnapshotTimers.get(card));
+    vehicleSnapshotTimers.delete(card);
+    vehicleSnapshots.delete(card);
+}
+function setCardVehicleSnapshot(card,record) {
+    clearCardVehicleSnapshot(card);
+    if (!record || record.expires<=Date.now()) {paintCardVehicle(card,null);return;}
+    vehicleSnapshots.set(card,record);
+    paintCardVehicle(card,record);
+    vehicleSnapshotTimers.set(card,setTimeout(()=>{
+        if (vehicleSnapshots.get(card)!==record) return;
+        clearCardVehicleSnapshot(card);
+        if (card.isConnected&&String(card.querySelector('.linea')?.dataset.tripId)===record.tripId)
+            paintCardVehicle(card,null);
+    },Math.max(0,record.expires-Date.now())));
+}
 function markArrivalFreshness(card) {
     const receipt = refreshState.receipts.get(card);
     if (!receipt) return;
@@ -1424,6 +1492,7 @@ function markArrivalFreshness(card) {
             receipt.arrival = receipt.scheduled;
             card.classList.add('programado');
             // Discard live vehicle actions and occupancy with the expired observation.
+            clearCardVehicleSnapshot(card);
             removeExistingEventListeners(card);
             card.querySelector('.additional-info-panel')?.remove();
             const vehicle = card.querySelector('.linea');
@@ -1672,6 +1741,7 @@ function updateLineAlerts(lineNumber, alerts) {
  * @throws {Error} Si no se puede recuperar los datos del API.
  */
 function renderBusDataUnavailable(lineItem, lineNumber, alertIcon = '', message = 'Sin datos ahora') {
+    clearCardVehicleSnapshot(lineItem);
     refreshState.receipts.delete(lineItem);
     removeExistingEventListeners(lineItem);
     lineItem.removeAttribute('title');
@@ -2030,6 +2100,9 @@ async function fetchBusTime(stopNumber, lineNumber, lineItem, allAlerts, routeId
         if (alertElement) alertElement.textContent = alertIcon;
         // Eventos click a diferentes elementos generados dinámicamente
         paintRoute(lineItem.querySelector('.linea'), busMasCercano?.route || selectedRows[0]);
+        const selectedTrip = busIdentity(busMasCercano?.trip_id);
+        const initialVehicle = selectedCardVehicle(vehicleSnapshots.get(lineItem),selectedTrip,busMasCercano?.realTime,received);
+        setCardVehicleSnapshot(lineItem,initialVehicle.record);
         addEventListeners(lineItem, { ...scheduledData, lineas: selectedRows }, lineNumber, stopNumber, busMasCercano?.route);
 
         lineItem.classList.remove('skeleton', 'skeleton-text');
@@ -2040,23 +2113,21 @@ async function fetchBusTime(stopNumber, lineNumber, lineItem, allAlerts, routeId
         const auxiliaryValid = () => currentCard(lineItem, generation);
         refreshState.active?.auxiliary.push(async auxSignal => {
             if (!auxiliaryValid() || auxSignal.aborted) return;
-            const info = busMasCercano?.trip_id ? await fetchBusInfo(busMasCercano.trip_id, auxSignal) : null;
-            if (!auxiliaryValid() || auxSignal.aborted) return;
-            if (info?.ocupacion) {
-                const labels = {no:'Sin datos de ocupación', empty:'Todos los asientos están libres',
-                    many:'Hay bastantes asientos libres', few:'Hay pocos asientos libres',
-                    standing:'No hay asientos, solo de pie', crushed:'No hay casi hueco libre',
-                    full:'Bus lleno, no hay sitios', not:'Bus lleno, no admite más personas'};
-                const occupancy = lineItem.querySelector('.ocupacion');
-                if (occupancy) {
-                    occupancy.classList.add(info.ocupacion);
-                    occupancy.textContent = occupancy.title = labels[info.ocupacion] || 'Sin datos de ocupación';
+            // The primary exact realtime row already provides occupancy.
+            // Avoid an unnecessary position request when its status is explicit.
+            if (selectedTrip && !initialVehicle.explicit) {
+                const result=await fetchBusInfoResult(selectedTrip,auxSignal);
+                if (!auxiliaryValid() || auxSignal.aborted ||
+                    String(lineItem.querySelector('.linea')?.dataset.tripId)!==selectedTrip) return;
+                if (result.status==='absent') setCardVehicleSnapshot(lineItem,null);
+                else if (result.status==='ok') {
+                    const expires=vehicleObservationExpiry(result.info,result.received);
+                    const record=expires?{tripId:selectedTrip,vehicleId:busIdentity(result.info.vehicleId),
+                        matricula:busIdentity(result.info.matricula),ocupacion:normalizeBusOccupancy(result.info.ocupacion),expires}:null;
+                    setCardVehicleSnapshot(lineItem,record);
                 }
-            }
-            const vehicle = lineItem.querySelector('.linea');
-            if (vehicle && info) {
-                vehicle.dataset.vehicleId = info.vehicleId || '';
-                vehicle.dataset.matricula = info.matricula ? cleanMatricula(info.matricula) : '';
+                // On an unavailable request preserve any still-valid matching
+                // snapshot; its own timer, not a refresh, ends freshness.
             }
             let buses = [];
             try {
@@ -2323,6 +2394,9 @@ function combineBusData(scheduledData, requestedCode = null, routeId = null) {
                     llegada: realtime.llegada,
                     fechaHoraLlegada: realtime.fechaHoraLlegada,
                     tripId: realtime.trip_id ? realtime.trip_id.toString() : undefined,
+                    ocupacion: realtime.ocupacion,
+                    timestamp: realtime.timestamp,
+                    receivedAt: realtime.receivedAt,
                     vehicleId: realtime.vehicleId ? realtime.vehicleId.toString() : undefined,
                     matricula: realtime.matricula ? realtime.matricula.toString() : undefined,
                     latitud: realtime.latitud ? realtime.latitud.toString() : undefined,
