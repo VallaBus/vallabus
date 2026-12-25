@@ -119,3 +119,62 @@ function routeIconColors(route) {
     const colors = routeColors(route);
     return colors ? `background-color:${colors.background};color:${colors.text};` : '';
 }
+// Advertised capabilities are optional and scoped to an exact route/boarding stop.
+function validatedRouteObservations(route) {
+    const routeId = routeIdOf(route);
+    const cap = route?.observations;
+    if (!routeId || !cap || typeof cap !== 'object') return null;
+    const stopIds = Array.isArray(cap.stopIds) ? [...new Set(cap.stopIds.filter(id => typeof id === 'string' && id.trim() && id === id.trim()))] : [];
+    const predictions = cap.predictions === true && stopIds.length > 0;
+    const positions = cap.positions === true;
+    return predictions || positions ? {routeId, predictions, positions, stopIds, demand:cap.demand === true} : null;
+}
+
+// A comma-delimited query can only carry exact opaque IDs without separators.
+function validPredictionDemandStopId(id) {
+    return typeof id === 'string' && id.length > 0 && id === id.trim() && !/[,\s\u0000-\u001f\u007f]/.test(id);
+}
+function predictionDemandStopBatches(ids) {
+    if (!Array.isArray(ids) || !ids.every(validPredictionDemandStopId)) return [];
+    const sorted = [...new Set(ids)].sort();
+    const batches = [];
+    for (let i=0;i<sorted.length;i+=8) batches.push(sorted.slice(i,i+8));
+    return batches;
+}
+
+// Wire times are ISO 8601 UTC; numbers without an agreed unit are not interpreted.
+function observationTime(value) {
+    if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/.test(value)) return NaN;
+    return Date.parse(value);
+}
+function observationExpiry(receivedAt, now) {
+    const received = observationTime(receivedAt);
+    return Number.isFinite(received) && received <= now && received + 90000 > now ? received + 90000 : 0;
+}
+function selectObservedArrival(payload, capability, now = Date.now()) {
+    if (!capability?.predictions || payload?.version !== 1 || !Array.isArray(payload.predictions)) return null;
+    const allowed = new Set(capability.stopIds);
+    const entries = [];
+    for (const p of payload.predictions) {
+        if (p?.routeId !== capability.routeId || !allowed.has(p?.stopId) ||
+            typeof p.predictionId !== 'string' || !p.predictionId.trim() ||
+            typeof p.ageSeconds !== 'number' || !Number.isFinite(p.ageSeconds) || p.ageSeconds < 0 || p.ageSeconds >= 90) continue;
+        const expires = observationExpiry(p.receivedAt, now);
+        const arrival = observationTime(p.arrivalTime);
+        if (!expires || !Number.isFinite(arrival) || arrival <= now) continue;
+        // Never extend a source receipt lifetime using the response's arrival time.
+        // Optional destination must come with the explicit, server-validated
+        // shape identity. Never infer it from the route-wide name or predictionId.
+        const hasDestination = typeof p.shapeId === 'string' && p.shapeId.trim() && p.shapeId === p.shapeId.trim()
+            && typeof p.destination === 'string' && p.destination.trim() && p.destination.length <= 256
+            && !/[\u0000-\u001f\u007f]/.test(p.destination);
+        const destination = hasDestination ? p.destination.trim() : null;
+        entries.push({arrival, expires: Math.min(expires, now + (90 - p.ageSeconds) * 1000, arrival), destination});
+    }
+    const first = entries.sort((a,b) => a.arrival - b.arrival || a.expires - b.expires)[0];
+    if (!first) return null;
+    // Simultaneous differently directed observations cannot claim one direction.
+    if (entries.some(entry => entry.arrival === first.arrival && entry.destination !== first.destination))
+        return {...first, destination:null};
+    return first;
+}

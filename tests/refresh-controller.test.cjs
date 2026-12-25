@@ -70,7 +70,7 @@ test('short resume recalculates absolute ETA; expired RT uses only future schedu
         remove:(...v)=>v.forEach(x=>classes.delete(x))}, querySelector:k=>nodes[k],
         removeAttribute() {}};
     const receipts = new WeakMap();
-    const c = vm.createContext({Date, clearTimeout(){}, refreshState:{receipts}, removeExistingEventListeners() {},
+    const c = vm.createContext({Date, clearTimeout(){}, observedCards:new WeakMap(), refreshState:{receipts}, removeExistingEventListeners() {},
         clearCardVehicleSnapshot() {}, restoreExpiredCardActions() {}, renderBusDataUnavailable:card=>receipts.delete(card)});
     vm.runInContext(section('function arrivalReceiptRemaining(', '// El diálogo de avisos'),c);
     const now=Date.now();
@@ -89,7 +89,7 @@ test('short resume recalculates absolute ETA; expired RT uses only future schedu
 test('repeated listener binding yields one map action after another card is removed', () => {
     let opens=0;
     const c=vm.createContext({AbortController, WeakMap, setTimeout:()=>0,
-        openTripMap:()=>opens++, scrollToElement() {}});
+        openTripMap:()=>opens++, hasDisplayedObservation:()=>false, scrollToElement() {}});
     vm.runInContext('const cardListeners = new WeakMap();' +
         section('function removeExistingEventListeners(', '/**') +
         section('function addEventListeners(', '/**\n * Combina los datos'),c);

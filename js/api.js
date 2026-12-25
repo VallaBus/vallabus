@@ -1290,6 +1290,7 @@ async function runBusRefresh({lines, fixed}, generation, controller) {
             const atIndex = stop.querySelectorAll(':scope > .line-info')[index];
             if (atIndex !== card) stop.insertBefore(card, atIndex || stop.querySelector('.remove-stop, .mostrar-horarios') || null);
             refreshState.cards.set(card, generation);
+            clearObservedArrival(card);
             markArrivalFreshness(card);
             const receipt = refreshState.receipts.get(card);
             if (receipt?.realtime) {
@@ -1409,6 +1410,190 @@ async function runBusRefresh({lines, fixed}, generation, controller) {
         }
     }
 }
+const observedCards = new WeakMap();
+function hasDisplayedObservation(card) {
+    const record = observedCards.get(card);
+    return !!(record?.surface && card.querySelector('.hora-tiempo') === record.surface);
+}
+function clearObservedArrival(card) {
+    const record = observedCards.get(card);
+    if (!record) return;
+    clearTimeout(record.timer);
+    observedCards.delete(card);
+    if (record.fallback && hasObservationSurface(card, record)) {
+        const saved = record.fallback;
+        card.replaceChildren(...saved.nodes);
+        card.className = saved.className;
+        if (saved.title === null) card.removeAttribute('title');
+        else card.setAttribute('title', saved.title);
+        restoreVehicleOnObservedFallback(card);
+        const alert = card.querySelector('.alert-icon');
+        if (alert) alert.textContent = lineAlertsByLine.has(String(card.dataset.lineNumber)) ? '⚠️' : '';
+    }
+}
+function hasObservationSurface(card, record) {
+    return !!(record?.surface && card.querySelector('.hora-tiempo') === record.surface);
+}
+function paintIndependentArrival(card) {
+    const record = observedCards.get(card);
+    const now = Date.now();
+    if (!record) return false;
+    if (!card.isConnected || record.generation !== refreshState.generation ||
+        document.visibilityState === 'hidden' || record.arrival.expires <= now) {
+        clearObservedArrival(card);
+        return false;
+    }
+    // A linked observation has a real trip identity and takes precedence.
+    if (refreshState.receipts.get(card)?.realtime) {
+        clearObservedArrival(card);
+        return false;
+    }
+    if (!hasObservationSurface(card, record)) {
+        const line = card.querySelector('.linea');
+        const details = card.querySelector('.trip-info');
+        const time = card.querySelector('.hora-tiempo');
+        if (!line || !details || !time?.querySelector('.tiempo') || !time.querySelector('.horaLlegada')) return false;
+        // Keep the actual scheduled nodes (and their listeners) off-screen for
+        // fallback. The replacement is the same existing card, not a new block.
+        const panel = card.querySelector('.additional-info-panel');
+        record.fallback = {nodes:[...card.childNodes],className:card.className,title:card.getAttribute('title')};
+        const lineCopy = line.cloneNode(true), detailCopy = details.cloneNode(true), timeCopy = time.cloneNode(true);
+        // Reuse existing route-name accessibility and official badge color even
+        // if the fallback was only a no-schedule placeholder.
+        paintRoute(lineCopy, record.route);
+        delete lineCopy.dataset.tripId;
+        delete lineCopy.dataset.vehicleId;
+        delete lineCopy.dataset.matricula;
+        const occupancy = detailCopy.querySelector('.ocupacion');
+        if (occupancy) {occupancy.className='ocupacion'; occupancy.textContent=''; occupancy.removeAttribute('title');}
+        for (const selector of ['.destino','.diferencia']) {
+            const node=detailCopy.querySelector(selector);
+            if (node) node.textContent='';
+        }
+        // Display only the independently verified variant destination, in the
+        // same existing field and with the original card's truncation rule.
+        const destination = record.arrival.destination;
+        const destinationNode = detailCopy.querySelector('.destino');
+        if (destinationNode && destination) destinationNode.textContent =
+            destination.length > 28 ? destination.substring(0,25) + '...' : destination;
+        const alert = detailCopy.querySelector('.alert-icon');
+        if (alert) alert.addEventListener('click', event => {event.stopPropagation(); showLineAlertsDialog(card.dataset.lineNumber);});
+        card.classList.remove('programado','propagated','adelantado','retrasado','no-data','skeleton','skeleton-text','refresh-pending','refresh-stale');
+        card.classList.add('realtime');
+        card.removeAttribute('title');
+        card.replaceChildren(lineCopy,detailCopy,timeCopy);
+        record.surface = timeCopy;
+        // Recreate only the existing neutral panel (favorite removal). No
+        // scheduled-trip follow action or occupancy belongs to this ETA.
+        createInfoPanel([],card.dataset.stopNumber,card.dataset.lineNumber,null,card.dataset.routeId || null)
+            .then(neutral => {
+                if (observedCards.get(card) !== record || !hasObservationSurface(card,record) ||
+                    card.querySelector('.additional-info-panel')) return;
+                if (panel?.classList.contains('open')) neutral.classList.add('open');
+                card.appendChild(neutral);
+            }).catch(()=>{});
+    }
+    const minutes = Math.max(0, Math.floor((record.arrival.arrival - now) / 60000));
+    const time = record.surface.querySelector('.tiempo');
+    time.className = 'tiempo hoy';
+    time.innerHTML = minutes > 59 ? Math.floor(minutes/60) + 'h <p>' + minutes%60 + ' min' : minutes + ' <p>min';
+    record.surface.querySelector('.horaLlegada').textContent =
+        new Date(record.arrival.arrival).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit',hour12:false});
+    return true;
+}
+// Demand is an opt-in signal only from a foreground favorite actually in view.
+// No new observer or polling: scrolling joins the next normal refresh cadence.
+function visiblePredictionFavorite(card) {
+    if (!card?.isConnected || document.visibilityState !== 'visible') return false;
+    // The map and schedule/dialog overlays leave the list in the DOM. A
+    // rectangle behind an occluding surface is not an actual consultation.
+    if (document.querySelector('#mapContainer.show')) return false;
+    const rect = card.getBoundingClientRect?.();
+    if (!rect || rect.width <= 0 || rect.height <= 0) return false;
+    const left = Math.max(0,rect.left), right = Math.min(window.innerWidth,rect.right);
+    const top = Math.max(0,rect.top), bottom = Math.min(window.innerHeight,rect.bottom);
+    if (right <= left || bottom <= top) return false;
+    const y = (top+bottom)/2;
+    return [.25,.5,.75].some(fraction => {
+        const hit = document.elementFromPoint(left + (right-left)*fraction,y);
+        return hit && card.contains(hit);
+    });
+}
+function visiblePredictionStopIds(owner, routeId, generation) {
+    const group = owner.demandObservationCards?.get(routeId);
+    if (!group || owner.controller.signal.aborted || generation !== refreshState.generation ||
+        document.visibilityState !== 'visible') return new Set();
+    const ids = new Set();
+    for (const [card,capability] of group) {
+        if (currentCard(card,generation,owner.controller.signal) && visiblePredictionFavorite(card))
+            for (const id of capability.stopIds) ids.add(id);
+    }
+    return ids;
+}
+async function requestDemandPredictions(owner,routeId,generation) {
+    const first = visiblePredictionStopIds(owner,routeId,generation);
+    const batches = predictionDemandStopBatches([...first]);
+    const results = [];
+    let index = 0;
+    // One request when possible; rare larger unions are split into bounded
+    // chunks, with no silent loss and at most two requests in flight per route.
+    await Promise.all(Array.from({length:Math.min(2,batches.length)},async()=>{
+        for (;;) {
+            const batch = batches[index++];
+            if (!batch) return;
+            const visible = visiblePredictionStopIds(owner,routeId,generation);
+            const ids = batch.filter(id=>visible.has(id));
+            if (!ids.length) continue;
+            try {
+                const response = await fetchApi('/v2/linePredictions/' + encodeURIComponent(routeId) +
+                    '?stopIds=' + encodeURIComponent(ids.join(',')),false,owner.controller.signal);
+                const body = await response.json();
+                if (body?.version === 1 && Array.isArray(body.predictions) && body.state !== 'unavailable')
+                    results.push(...body.predictions.filter(p=>ids.includes(p?.stopId)));
+            } catch (_) { /* Scheduled fallback remains; no retry or alternate host. */ }
+        }
+    }));
+    return {version:1,predictions:results};
+}
+function queueObservedArrival(card, route, generation) {
+    const capability = validatedRouteObservations(route);
+    const owner = refreshState.active;
+    if (!capability?.predictions || !owner || !currentCard(card,generation,owner.controller.signal)) return;
+    owner.observationPromises ||= new Map();
+    if (capability.demand) {
+        if (!capability.stopIds.every(validPredictionDemandStopId)) return;
+        owner.demandObservationCards ||= new Map();
+        owner.demandObservationPromises ||= new Map();
+        if (!owner.demandObservationCards.has(capability.routeId)) owner.demandObservationCards.set(capability.routeId,new Map());
+        owner.demandObservationCards.get(capability.routeId).set(card,capability);
+    }
+    owner.auxiliary.push(async auxSignal => {
+        if (!currentCard(card,generation,owner.controller.signal) || auxSignal.aborted) return;
+        if (capability.demand && !visiblePredictionFavorite(card)) return;
+        const promises = capability.demand ? owner.demandObservationPromises : owner.observationPromises;
+        let pending = promises.get(capability.routeId);
+        if (!pending) {
+            pending = capability.demand
+                ? requestDemandPredictions(owner,capability.routeId,generation)
+                : fetchApi('/v2/linePredictions/' + encodeURIComponent(capability.routeId),false,owner.controller.signal)
+                    .then(response => response.json()).catch(()=>null);
+            promises.set(capability.routeId,pending);
+        }
+        const payload = await pending;
+        if (!currentCard(card,generation,owner.controller.signal) || auxSignal.aborted ||
+            (capability.demand && !visiblePredictionFavorite(card))) return;
+        const arrival = selectObservedArrival(payload,capability);
+        if (!arrival || document.visibilityState === 'hidden' || refreshState.receipts.get(card)?.realtime) return;
+        const record = {generation,arrival,route,timer:null,fallback:null,surface:null};
+        observedCards.set(card,record);
+        paintIndependentArrival(card);
+        record.timer = setTimeout(() => {
+            if (observedCards.get(card) !== record) return;
+            clearObservedArrival(card);
+            if (card.isConnected) markArrivalFreshness(card);
+        },Math.max(0,arrival.expires-Date.now()));
+    });
+}
 const cardListeners = new WeakMap();
 function markRefreshFailed(card) {
     card.classList.remove('refresh-pending');
@@ -1495,7 +1680,20 @@ function setCardVehicleSnapshot(card,record) {
             paintCardVehicle(card,null);
     },Math.max(0,record.expires-Date.now())));
 }
+// A detached scheduled card can outlive its vehicle observation while a
+// separate unlinked ETA is shown. Restoring it cannot revive expired icons.
+function restoreVehicleOnObservedFallback(card) {
+    const record=vehicleSnapshots.get(card);
+    if (record && record.expires>Date.now() &&
+        String(card.querySelector('.linea')?.dataset.tripId)===record.tripId) {
+        paintCardVehicle(card,record);
+    } else {
+        clearCardVehicleSnapshot(card);
+        paintCardVehicle(card,null);
+    }
+}
 function markArrivalFreshness(card) {
+    if (observedCards.has(card) && paintIndependentArrival(card)) return;
     const receipt = refreshState.receipts.get(card);
     if (!receipt) return;
     const now = Date.now();
@@ -1788,6 +1986,7 @@ function renderBusDataUnavailable(lineItem, lineNumber, alertIcon = '', message 
                 <div class="horaLlegada"></div>
             </div>
         `;
+    if (observedCards.has(lineItem)) paintIndependentArrival(lineItem);
 }
 
 async function fetchBusTime(stopNumber, lineNumber, lineItem, allAlerts, routeId = null, generation = refreshState.generation, signal = undefined, futurePass = false, initialData = null, receivedAt = null) {
@@ -1827,6 +2026,7 @@ async function fetchBusTime(stopNumber, lineNumber, lineItem, allAlerts, routeId
             return;
         }
         const effectiveRouteId = routeId || routeIdOf(selectedRows[0]);
+        if (!futurePass) queueObservedArrival(lineItem,selectedRows[0],generation);
         const combinedData = combineBusData({lineas: selectedRows}, lineNumber, effectiveRouteId);
         let busesLinea = combinedData[lineNumber];
 
@@ -2059,7 +2259,7 @@ async function fetchBusTime(stopNumber, lineNumber, lineItem, allAlerts, routeId
                 }
                 lineItem.dispatchEvent(new CustomEvent('stopmetadata', {detail: {parada: scheduledData.parada?.[0]}}));
                 // Comprobamos si hay que mandar notificaciones
-                checkAndSendBusArrivalNotification(tiempoRestante, lineNumber, stopNumber, scheduledData.parada?.[0]?.parada || stopNumber);
+                if (!hasDisplayedObservation(lineItem)) checkAndSendBusArrivalNotification(tiempoRestante, lineNumber, stopNumber, scheduledData.parada?.[0]?.parada || stopNumber);
 
             } else {
                 // Si no hay bus más cercano
@@ -2124,15 +2324,20 @@ async function fetchBusTime(stopNumber, lineNumber, lineItem, allAlerts, routeId
         const initialPanel = await createInfoPanel([], stopNumber, lineNumber, busMasCercano, routeId);
         if (!valid()) return;
         if (panelWasOpen) initialPanel.classList.add('open');
-        lineItem.appendChild(initialPanel);
+        if (!hasDisplayedObservation(lineItem)) lineItem.appendChild(initialPanel);
+        else {
+            const record = observedCards.get(lineItem);
+            if (record?.fallback) record.fallback.nodes.push(initialPanel);
+        }
+        if (observedCards.has(lineItem)) paintIndependentArrival(lineItem);
         const auxiliaryValid = () => currentCard(lineItem, generation);
         refreshState.active?.auxiliary.push(async auxSignal => {
-            if (!auxiliaryValid() || auxSignal.aborted) return;
+            if (!auxiliaryValid() || auxSignal.aborted || hasDisplayedObservation(lineItem)) return;
             // The primary exact realtime row already provides occupancy.
             // Avoid an unnecessary position request when its status is explicit.
             if (selectedTrip && !initialVehicle.explicit) {
                 const result=await fetchBusInfoResult(selectedTrip,auxSignal,initialVehicle.record?.vehicleId);
-                if (!auxiliaryValid() || auxSignal.aborted ||
+                if (!auxiliaryValid() || auxSignal.aborted || hasDisplayedObservation(lineItem) ||
                     String(lineItem.querySelector('.linea')?.dataset.tripId)!==selectedTrip) return;
                 if (result.status==='absent') setCardVehicleSnapshot(lineItem,null);
                 else if (result.status==='ok') {
@@ -2149,9 +2354,9 @@ async function fetchBusTime(stopNumber, lineNumber, lineItem, allAlerts, routeId
                 if (busMasCercano && busesLinea)
                     buses = await getNextBuses(busMasCercano, busesLinea, stopNumber, lineNumber, 2, routeId, effectiveRouteId, auxSignal);
             } catch (_) {}
-            if (!auxiliaryValid() || auxSignal.aborted) return;
+            if (!auxiliaryValid() || auxSignal.aborted || hasDisplayedObservation(lineItem)) return;
             const panel = await createInfoPanel(buses, stopNumber, lineNumber, busMasCercano, routeId);
-            if (auxiliaryValid() && !auxSignal.aborted) {
+            if (auxiliaryValid() && !auxSignal.aborted && !hasDisplayedObservation(lineItem)) {
                 const existing = lineItem.querySelector('.additional-info-panel');
                 if (existing && !existing.classList.contains('open')) existing.replaceWith(panel);
                 else if (!existing) lineItem.appendChild(panel);
@@ -2303,6 +2508,7 @@ function addEventListeners(lineItem, scheduledData, lineNumber, stopNumber, rout
 
     // Add lineItem listener para mostrar el mapa al hacer clic
     const lineItemListener = function (event) {
+        if (hasDisplayedObservation(lineItem)) { event.stopPropagation(); return; }
         // Obtenemos el tripId del elemento hermano llamado .linea
         const brotherElement = this.firstElementChild;
         const tripId = brotherElement.getAttribute('data-trip-id');

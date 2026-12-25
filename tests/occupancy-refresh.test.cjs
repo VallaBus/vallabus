@@ -84,3 +84,12 @@ test('position response selects exact known vehicle, rejects conflicting/ambiguo
  data={error:'No hay datos disponibles en tiempo real para el viaje trip-b.'};
  assert.equal((await c.fetchBusInfoResult('trip-a',undefined,'345')).status,'error');
 });
+
+test('restoring detached scheduled fallback cannot revive an expired occupancy observation',()=>{
+ const {c,advance}=setup();const line={dataset:{tripId:'trip-a'}},occupancy={className:'ocupacion null'};
+ const card={isConnected:true,querySelector:s=>s==='.linea'?line:occupancy};
+ const first=c.selectedCardVehicle(null,'trip-a',rt,now,now).record;
+ c.setCardVehicleSnapshot(card,first);assert.equal(occupancy.className,'ocupacion many');
+ advance(91000);c.restoreVehicleOnObservedFallback(card);
+ assert.equal(occupancy.className,'ocupacion null');assert.equal(line.dataset.vehicleId,undefined);
+});

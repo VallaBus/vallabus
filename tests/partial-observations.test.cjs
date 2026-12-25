@@ -1,0 +1,197 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const c = vm.createContext({});
+vm.runInContext(fs.readFileSync(__dirname+'/../js/route-metadata.js','utf8'), c);
+const mapa=fs.readFileSync(__dirname+'/../js/mapa.js','utf8');
+vm.runInContext(mapa.slice(mapa.indexOf('function validMapPoint('),mapa.indexOf('function validBusMapPosition(')),c);
+const now=Date.parse('2026-12-25T17:35:21Z');
+const route={lineaId:'M12-exact',linea:'L01',observations:{predictions:true,positions:true,stopIds:['exact-stop']}};
+const cap=c.validatedRouteObservations(route);
+const actual={routeId:'M12-exact',stopId:'exact-stop',predictionId:'p1',receivedAt:'2026-12-25T17:35:16.620Z',arrivalTime:'2026-12-25T17:37:42.627Z',ageSeconds:5};
+const gps={lineaId:'M12-exact',tripId:null,vehicleId:'284',latitud:41.58450861111111,longitud:-4.725649166666667,receivedAt:'2026-12-25T17:35:12.000Z',timestamp:null};
+const payload=predictions=>({version:1,predictions});
+test('capabilities require exact IDs and strict flags; old API and urban do not query',()=>{
+ assert.equal(c.validatedRouteObservations({linea:'L01'}),null);
+ assert.equal(c.validatedRouteObservations({lineaId:'M12-exact',observations:{predictions:'true',stopIds:['exact-stop']}}),null);
+ assert.equal(c.validatedRouteObservations({lineaId:'M12-exact',observations:{predictions:true,stopIds:[]}}),null);
+ assert.equal(cap.routeId,'M12-exact');
+ assert.equal(cap.stopIds[0],'exact-stop');
+});
+test('observed ETA uses exact route/opaque stop, earliest valid arrival, and original source expiry',()=>{
+ const result=c.selectObservedArrival(payload([actual,{...actual,arrivalTime:'2026-12-25T17:38:00Z'},{...actual,stopId:'other',arrivalTime:'2026-12-25T17:35:30Z'},{...actual,routeId:'other',arrivalTime:'2026-12-25T17:35:30Z'}]),cap,now);
+ assert.equal(result.arrival,Date.parse(actual.arrivalTime));
+ assert.equal(result.expires,now+85000);
+ assert.equal(c.selectObservedArrival(payload([actual]),cap,now+91000),null);
+ for(const p of [{ageSeconds:91},{receivedAt:null},{receivedAt:'2026-12-25T17:36:00Z'},{arrivalTime:'2026-12-25T17:35:20Z'},{ageSeconds:null},{predictionId:''},{stopId:'exact-stop-2'}])
+   assert.equal(c.selectObservedArrival(payload([{...actual,...p}]),cap,now),null,JSON.stringify(p));
+});
+test('duplicate public M13 routes are never mixed; capability uses exact identity',()=>{
+ const rows=[{...route,linea:'M13',lineaId:'M13-a'},{...route,linea:'M13',lineaId:'M13-b'}];
+ assert.equal(c.selectRouteRows({lineas:rows},'M13',null).length,0);
+ const selected=c.selectRouteRows({lineas:rows},'M13','M13-b');
+ const metadata=c.validatedRouteObservations(selected[0]);
+ assert.equal(metadata.routeId,'M13-b');
+ assert.equal(c.selectObservedArrival(payload([{...actual,routeId:'M13-a'}]),metadata,now),null);
+});
+test('late shared prediction response cannot paint removed card or old generation',async()=>{
+ const api=fs.readFileSync(__dirname+'/../js/api.js','utf8');
+ const ctx=vm.createContext({
+  WeakMap, Map, AbortController, document:{visibilityState:'visible'}, Date,
+  validatedRouteObservations:()=>cap, selectObservedArrival:()=>({arrival:now+120000,expires:now+85000}),
+  currentCard:(card,g,signal)=>card.isConnected && g===ctx.refreshState.generation && !signal?.aborted,
+  setTimeout:()=>0,clearTimeout(){},fetchApi:()=>new Promise(resolve=>ctx.complete=resolve),
+  refreshState:{generation:1,receipts:new WeakMap(),active:{controller:new AbortController(),auxiliary:[]}}
+ });
+ vm.runInContext(api.slice(api.indexOf('const observedCards ='),api.indexOf('const cardListeners =')),ctx);
+ const card={isConnected:true,querySelector:()=>null};
+ ctx.queueObservedArrival(card,route,1);
+ const work=ctx.refreshState.active.auxiliary[0](new AbortController().signal);
+ card.isConnected=false;ctx.refreshState.generation++;
+ ctx.complete({json:async()=>payload([actual])});
+ await work;
+ assert.equal(vm.runInContext('observedCards.has(globalThis.card)',Object.assign(ctx,{card})),false);
+});
+test('the card uses the original green realtime class, not additional UI or guessed trip actions',()=>{
+ const api=fs.readFileSync(__dirname+'/../js/api.js','utf8');
+ const block=api.slice(api.indexOf('function paintIndependentArrival('),api.indexOf('function queueObservedArrival('));
+ assert.match(block,/card.classList.add\('realtime'\)/);
+ assert.match(block,/delete lineCopy.dataset.tripId/);
+ assert.match(block,/delete lineCopy.dataset.vehicleId/);
+ assert.match(block,/createInfoPanel\(\[\],card.dataset.stopNumber,card.dataset.lineNumber,null/);
+ assert.doesNotMatch(block,/En directo|line-observation|linePositions/);
+});
+test('existing linked trip is preferred over an independent line ETA',()=>{
+ const api=fs.readFileSync(__dirname+'/../js/api.js','utf8');
+ const ctx=vm.createContext({WeakMap,Map,Date,document:{visibilityState:'visible'},clearTimeout(){},
+  refreshState:{generation:1,receipts:new WeakMap()}, lineAlertsByLine:new Map()});
+ vm.runInContext(api.slice(api.indexOf('const observedCards ='),api.indexOf('const cardListeners =')),ctx);
+ const card={isConnected:true,querySelector:()=>null};ctx.card=card;
+ vm.runInContext('observedCards.set(card,{generation:1,arrival:{expires:Date.now()+10000}});refreshState.receipts.set(card,{realtime:true})',ctx);
+ assert.equal(ctx.paintIndependentArrival(card),false);
+ assert.equal(vm.runInContext('observedCards.has(card)',ctx),false);
+});
+test('expiry restores previously rendered scheduled nodes and does not invent a trip',()=>{
+ const api=fs.readFileSync(__dirname+'/../js/api.js','utf8');
+ const ctx=vm.createContext({WeakMap,Map,Date,clearTimeout(){},restoreVehicleOnObservedFallback(){},lineAlertsByLine:new Map()});
+ vm.runInContext(api.slice(api.indexOf('const observedCards ='),api.indexOf('const cardListeners =')),ctx);
+ const surface={}, fallbackNodes=[{original:'genuine scheduled trip'}];let restored=null;
+ const card={querySelector:s=>s==='.hora-tiempo'?surface:null,replaceChildren:(...n)=>restored=n,removeAttribute(){},dataset:{lineNumber:'L01'}};
+ ctx.card=card;ctx.surface=surface;ctx.fallbackNodes=fallbackNodes;
+ vm.runInContext("observedCards.set(card,{surface,fallback:{nodes:fallbackNodes,className:'line-info programado',title:null}})",ctx);
+ ctx.clearObservedArrival(card);
+ assert.deepEqual(restored,fallbackNodes); assert.equal(card.className,'line-info programado');
+ assert.equal(vm.runInContext('observedCards.has(card)',ctx),false);
+});
+test('destination comes only from optional validated shape metadata, not schedule or opaque prediction identity',()=>{
+ const verified={...actual,shapeId:'shape-exact',destination:'VALLADOLID'};
+ const selected=c.selectObservedArrival(payload([verified]),cap,now);
+ assert.equal(selected.destination,'VALLADOLID');
+ for(const p of [{...actual,destination:'VALLADOLID'},{...actual,shapeId:'shape-exact'},
+  {...actual,shapeId:' ',destination:'VALLADOLID'},{...verified,destination:'\ninvalid'}, {...verified,destination:'x'.repeat(257)}])
+   assert.equal(c.selectObservedArrival(payload([p]),cap,now).destination,null);
+ assert.equal(c.selectObservedArrival(payload([{...verified,routeId:'wrong'}]),cap,now),null);
+ assert.equal(c.selectObservedArrival(payload([verified]),cap,now+91000),null);
+ assert.equal(c.selectObservedArrival(payload([verified,{...verified,predictionId:'p2',destination:'LAGUNA DE DUERO'}]),cap,now).destination,null);
+ // Different earlier prediction without verified destination remains blank.
+ assert.equal(c.selectObservedArrival(payload([verified,{...actual,arrivalTime:'2026-12-25T17:36:00Z'}]),cap,now).destination,null);
+});
+test('demand capability is strict optional; exact opaque IDs batch in sorted groups of eight',()=>{
+ assert.equal(cap.demand,false);
+ assert.equal(c.validatedRouteObservations({...route,observations:{...route.observations,demand:'true'}}).demand,false);
+ assert.equal(c.validatedRouteObservations({...route,observations:{...route.observations,demand:true}}).demand,true);
+ const ids=['z','a','b','c','d','e','f','g','h','a'];
+ assert.deepEqual(JSON.parse(JSON.stringify(c.predictionDemandStopBatches(ids))),[['a','b','c','d','e','f','g','h'],['z']]);
+ assert.equal(c.predictionDemandStopBatches(['x,y']).length,0);
+ assert.equal(c.predictionDemandStopBatches([' x']).length,0);
+});
+function demandHarness(fetchHandler=async()=>({json:async()=>payload([])})) {
+ const api=fs.readFileSync(__dirname+'/../js/api.js','utf8');
+ const calls=[];
+ const ctx=vm.createContext({
+  WeakMap, Map, Set, AbortController, document:{visibilityState:'visible',querySelector:()=>null,elementFromPoint:()=>({visible:true})}, window:{innerHeight:900,innerWidth:430}, Date,
+  currentCard:(card,g,signal)=>card.isConnected && g===ctx.refreshState.generation && !signal?.aborted,
+  setTimeout:()=>0,clearTimeout(){},
+  fetchApi:(url,fallback,signal)=>{calls.push({url,fallback,signal});return fetchHandler(url,fallback,signal);},
+  refreshState:{generation:1,receipts:new WeakMap(),active:{controller:new AbortController(),auxiliary:[]}}
+ });
+ vm.runInContext(fs.readFileSync(__dirname+'/../js/route-metadata.js','utf8'),ctx);
+ vm.runInContext(api.slice(api.indexOf('const observedCards ='),api.indexOf('const cardListeners =')),ctx);
+ const card=(top=200)=>({isConnected:true,querySelector:()=>null,contains:node=>node?.visible===true,getBoundingClientRect:()=>({top,bottom:top+70,left:5,right:425,width:420,height:70})});
+ const metadata=(ids,demand=true,id='EXT:feed:route')=>({lineaId:id,linea:'M13',observations:{predictions:true,positions:false,stopIds:ids,demand}});
+ const drain=()=>Promise.all(ctx.refreshState.active.auxiliary.map(task=>task(new AbortController().signal)));
+ const queue=(card,ids,demand=true,id)=>ctx.queueObservedArrival(card,metadata(ids,demand,id),1);
+ return {ctx,calls,card,metadata,drain,queue};
+}
+test('visible favorites share one exact-route demand with union of opaque IDs; hidden/offscreen excluded',async()=>{
+ const h=demandHarness();
+ h.queue(h.card(),['EXT:feed:stop-b']);
+ h.queue(h.card(300),['EXT:feed:stop-a','EXT:feed:stop-b']);
+ h.queue(h.card(1000),['EXT:feed:offscreen']);
+ const removed=h.card(400);h.queue(removed,['EXT:feed:removed']);removed.isConnected=false;
+ await h.drain();
+ assert.equal(h.calls.length,1);
+ assert.equal(h.calls[0].url,'/v2/linePredictions/EXT%3Afeed%3Aroute?stopIds=EXT%3Afeed%3Astop-a%2CEXT%3Afeed%3Astop-b');
+ assert.equal(h.calls[0].fallback,false);
+ assert.equal(h.calls[0].signal,h.ctx.refreshState.active.controller.signal);
+});
+test('more than eight visible exact stop IDs split only as needed and never truncate silently',async()=>{
+ const h=demandHarness(),ids=Array.from({length:9},(_,i)=>'EXT:feed:stop-'+i);
+ h.queue(h.card(),ids);await h.drain();
+ assert.equal(h.calls.length,2);
+ const batches=h.calls.map(call=>decodeURIComponent(call.url.split('stopIds=')[1]).split(','));
+ assert.deepEqual(batches.map(batch=>batch.length),[8,1]);
+ assert.deepEqual(batches.flat(),ids);
+});
+test('hidden foreground change, irrelevant capabilities, and malformed demand never trigger interest',async()=>{
+ const h=demandHarness();
+ h.queue(h.card(),['EXT:feed:a']);
+ h.ctx.document.visibilityState='hidden';await h.drain();assert.equal(h.calls.length,0);
+ const off=demandHarness();off.queue(off.card(1000),['EXT:feed:b']);await off.drain();assert.equal(off.calls.length,0);
+ const bad=demandHarness();bad.queue(bad.card(),['EXT:feed:x,y']);bad.ctx.queueObservedArrival(bad.card(),{lineaId:'urban',linea:'5'},1);await bad.drain();assert.equal(bad.calls.length,0);
+});
+test('legacy optional capability uses cached-only endpoint; public-code collisions keep exact demand routes separate',async()=>{
+ const h=demandHarness();
+ h.queue(h.card(),['EXT:feed:stop-a'],false,'EXT:feed:old');
+ h.queue(h.card(300),['EXT:feed:stop-a'],true,'EXT:feed:one');
+ h.queue(h.card(400),['EXT:feed:stop-a'],true,'EXT:feed:two');
+ await h.drain();
+ assert.equal(h.calls.length,3);
+ assert.ok(h.calls.some(call=>call.url==='/v2/linePredictions/EXT%3Afeed%3Aold'));
+ assert.ok(h.calls.some(call=>call.url.includes('EXT%3Afeed%3Aone?stopIds=')));
+ assert.ok(h.calls.some(call=>call.url.includes('EXT%3Afeed%3Atwo?stopIds=')));
+ const api=fs.readFileSync(__dirname+'/../js/api.js','utf8');
+ assert.match(api,/if \(!futurePass\) queueObservedArrival\(/);
+});
+test('pending, unavailable and HTTP error do not create an observation or poll again',async()=>{
+ for(const handler of [
+  async()=>({json:async()=>({version:1,state:'pending',predictions:[]})}),
+  async()=>({json:async()=>({version:1,state:'unavailable',predictions:[actual]})}),
+  async()=>{throw Error('503');}
+ ]) {
+  const h=demandHarness(handler),card=h.card();
+  h.queue(card,['EXT:feed:stop-a']);await h.drain();
+  assert.equal(h.calls.length,1);
+  h.ctx.card=card;
+  assert.equal(vm.runInContext('observedCards.has(card)',h.ctx),false);
+ }
+});
+test('pending route response preserves current rows for requested stops only, without retrying',async()=>{
+ const rows=[{...actual,routeId:'EXT:feed:route',stopId:'EXT:feed:a'},{...actual,routeId:'EXT:feed:route',stopId:'EXT:feed:other'}];
+ const h=demandHarness(async()=>({json:async()=>({version:1,state:'pending',predictions:rows})}));
+ const card=h.card();
+ h.queue(card,['EXT:feed:a']);
+ const body=await h.ctx.requestDemandPredictions(h.ctx.refreshState.active,'EXT:feed:route',1);
+ assert.equal(h.calls.length,1);assert.equal(body.predictions.length,1);assert.equal(body.predictions[0].stopId,'EXT:feed:a');
+});
+test('a favorite behind a map or occluding dialog is not a visible demand',async()=>{
+ const map=demandHarness();map.queue(map.card(),['EXT:feed:a']);
+ map.ctx.document.querySelector=selector=>selector==='#mapContainer.show'?{}:null;
+ await map.drain();assert.equal(map.calls.length,0);
+ const dialog=demandHarness();dialog.queue(dialog.card(),['EXT:feed:a']);
+ dialog.ctx.document.elementFromPoint=()=>({visible:false});
+ await dialog.drain();assert.equal(dialog.calls.length,0);
+ const visible=demandHarness();visible.queue(visible.card(),['EXT:feed:a']);
+ await visible.drain();assert.equal(visible.calls.length,1);
+});
