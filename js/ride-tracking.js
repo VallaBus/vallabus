@@ -244,7 +244,9 @@
         return Number.isFinite(number) ? number : null;
     }
 
-    function getLineColor(lineNumber) {
+    function getLineColor(lineNumber, route = null) {
+        const colors = typeof routeColors === 'function' ? routeColors(route) : null;
+        if (colors) return colors.background;
         const normalized = String(lineNumber ?? '').trim().replace(/[^a-zA-Z0-9_-]/g, '');
         if (!normalized || !document.body) return '';
 
@@ -266,6 +268,8 @@
         return {
             tripId: context.tripId != null ? String(context.tripId) : null,
             lineNumber: context.lineNumber != null ? String(context.lineNumber) : '',
+            route: typeof routeColors === 'function' && routeColors(context.route)
+                ? {colorLinea: routeColors(context.route).background, colorTexto: routeColors(context.route).text} : null,
             vehicleId: context.vehicleId || null,
             matricula: context.matricula || null,
             stopNumber: context.stopNumber != null ? String(context.stopNumber) : '',
@@ -1490,7 +1494,7 @@
         state.phase = 'waiting';
         state.tripId = context.tripId;
         state.lineNumber = context.lineNumber;
-        state.lineColor = getLineColor(context.lineNumber);
+        state.lineColor = getLineColor(context.lineNumber, context.route);
         state.vehicleId = context.vehicleId;
         state.matricula = context.matricula;
         state.stopNumber = context.stopNumber;
@@ -1608,7 +1612,7 @@
 
     function setMapContext(context) {
         state.mapContext = normalizeContext(context);
-        state.lineColor = getLineColor(state.mapContext.lineNumber);
+        state.lineColor = getLineColor(state.mapContext.lineNumber, state.mapContext.route);
         bindUi();
         render();
         requestAnimationFrame(() => {

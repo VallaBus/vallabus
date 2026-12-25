@@ -1,3 +1,59 @@
+// Nominatim bounds use west, north, east, south.
+function validGeoPoint(x, y) {
+    return (typeof x === 'number' || typeof x === 'string' && x.trim() !== '')
+        && (typeof y === 'number' || typeof y === 'string' && y.trim() !== '')
+        && Number.isFinite(Number(x)) && Number.isFinite(Number(y))
+        && Math.abs(Number(x)) <= 180 && Math.abs(Number(y)) <= 90;
+}
+function stopSearchViewbox(stops) {
+    const points = (Array.isArray(stops) ? stops : []).map(s => s?.ubicacion)
+        .filter(p => p && validGeoPoint(p.x, p.y));
+    if (!points.length) return '-4.8835282,41.7195078,-4.6481,41.5410';
+    const xs = points.map(p => Number(p.x)), ys = points.map(p => Number(p.y)), margin = 0.02;
+    return [Math.max(-180, Math.min(...xs)-margin), Math.min(90, Math.max(...ys)+margin),
+        Math.min(180, Math.max(...xs)+margin), Math.max(-90, Math.min(...ys)-margin)].join(',');
+}
+function addressStreet(result) {
+    const a = result?.properties?.address || {};
+    const street = a.road || a.pedestrian;
+    if (typeof street !== 'string' || !street.trim()) return null;
+    const normalize = value => String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase().replace(/\s+/g, ' ').trim();
+    return JSON.stringify([normalize(street), normalize(a.house_number)]);
+}
+function addressResultLabel(result) {
+    const a = result?.properties?.address || {};
+    const street = a.road || a.pedestrian;
+    if (typeof street !== 'string' || !street.trim()) return String(result?.name || '');
+    const city = a.municipality || a.city || a.town || a.village;
+    if (typeof city !== 'string' || !city.trim()) return String(result?.name || '');
+    return [street, a.house_number, city].filter(v => typeof v === 'string' && v.trim()).join(', ');
+}
+function orderAddressResults(results, location) {
+    if (!Array.isArray(results) || !validGeoPoint(location?.x, location?.y)) return results;
+    const groups = new Map(), output = results.slice();
+    const distance = r => {
+        if (!validGeoPoint(r?.center?.lng, r?.center?.lat)) return Infinity;
+        const rad = n => Number(n) * Math.PI / 180;
+        const lat = rad(location.y), other = rad(r.center.lat);
+        const h = Math.sin((other-lat)/2)**2 + Math.cos(lat)*Math.cos(other)
+            * Math.sin(rad(Number(r.center.lng)-Number(location.x))/2)**2;
+        return 2 * Math.asin(Math.sqrt(Math.min(1, Math.max(0, h))));
+    };
+    results.forEach((r, i) => {
+        const key = addressStreet(r);
+        if (!key || !Number.isFinite(distance(r))) return;
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(i);
+    });
+    for (const indices of groups.values()) {
+        const ordered = indices.map(i => ({r: results[i], i, d: distance(results[i])}))
+            .sort((a,b) => a.d-b.d || a.i-b.i);
+        indices.forEach((index, i) => { output[index] = ordered[i].r; });
+    }
+    return output;
+}
+
 document.addEventListener('DOMContentLoaded', function () {
     const elements = [
         'fav-destinations',
@@ -320,8 +376,9 @@ document.addEventListener('DOMContentLoaded', function () {
         const geocoder = L.Control.Geocoder.nominatim({
             geocodingQueryParams: {
                 countrycodes: 'es',
-                viewbox: '-4.8835282,41.7195078,-4.6481,41.5410',  // Formato correcto: left,top,right,bottom
-                bounded: 1
+                viewbox: stopSearchViewbox(typeof busStops !== 'undefined' ? busStops : []),
+                bounded: 0,
+                addressdetails: 1
             }
         });
 
@@ -342,8 +399,8 @@ document.addEventListener('DOMContentLoaded', function () {
 
             // Opcional: Realizar una búsqueda inversa para obtener el nombre de la ubicación
             geocoder.reverse(e.latlng, currentMap.options.crs.scale(currentMap.getZoom()), function (results) {
-                if (results.length > 0) {
-                    document.getElementById(`${dialogId}SearchInput`).value = results[0].name;
+                if (results.length > 0 && searchInput.isConnected && searchInput.closest('.dialog')?.style.display !== 'none') {
+                    searchInput.value = results[0].name;
                 }
             });
         });
@@ -360,9 +417,12 @@ document.addEventListener('DOMContentLoaded', function () {
                 geocoder.geocode(searchInput.value, function (results) {
                     searchResults.innerHTML = '';
                     searchResults.style.display = results.length > 0 ? 'block' : 'none';
-                    results.forEach(function (r) {
+                    const reference = typeof getFreshKnownLocation === 'function' ? getFreshKnownLocation() : null;
+                    orderAddressResults(results, reference).forEach(function (r) {
                         const li = document.createElement('li');
-                        li.textContent = r.name;
+                        li.textContent = addressResultLabel(r);
+                        li.title = String(r.name || '');
+                        li.setAttribute('aria-label', String(r.name || ''));
                         li.className = 'search-result-item';
                         li.addEventListener('click', function () {
                             if (marker) {
@@ -416,10 +476,10 @@ document.addEventListener('DOMContentLoaded', function () {
                     document.getElementById(latInputId).value = lat;
                     document.getElementById(lonInputId).value = lon;
 
-                    // Realizar búsqueda inversa para obtener el nombre de la ubicación
+                    // Obtener la dirección al solicitar explícitamente la ubicación actual.
                     geocoder.reverse({ lat: lat, lng: lon }, currentMap.options.crs.scale(currentMap.getZoom()), function (results) {
-                        if (results.length > 0) {
-                            document.getElementById(`${dialogId}SearchInput`).value = results[0].name;
+                        if (results.length > 0 && searchInput.isConnected && searchInput.closest('.dialog')?.style.display !== 'none') {
+                            searchInput.value = results[0].name;
                         }
                     });
                 }, function () {

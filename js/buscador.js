@@ -19,6 +19,13 @@ function clearSelectedStop() {
     stopInput.removeAttribute('data-stop-number');
 }
 
+function getFreshKnownLocation() {
+    return lastKnownLocation && Date.now() - lastLocationTime < 30000
+        && Number.isFinite(lastKnownLocation.x) && Number.isFinite(lastKnownLocation.y)
+        && Math.abs(lastKnownLocation.x) <= 180 && Math.abs(lastKnownLocation.y) <= 90
+        ? lastKnownLocation : null;
+}
+
 function getUserLocation(callback) {
     const now = Date.now();
     if (lastKnownLocation && (now - lastLocationTime < 30000)) {
@@ -105,78 +112,33 @@ function showNearbyStopsLink(container) {
         container.innerHTML = '';
         displayLoadingSpinner();
         closeAllDialogs(dialogIds);
-        getUserLocation(function(location) {
-            const position = location
-                ? { coords: { latitude: location.y, longitude: location.x } }
-                : null;
-            showNearestStops(position);
-            toogleSidebar();
-        });
+        showNearestStops(null);
+        toogleSidebar();
     });
     container.appendChild(resultElement);
 }
 
 async function showTop5NearestStops(container) {
-    getUserLocation(async function(location) {
-        if (location) {
-            const userLocation = location;
-            const busStops = await loadBusStops();
-            
-            let sortedStops = busStops.map(stop => {
-                let distance = calculateDistance(userLocation, stop.ubicacion);
-                return { ...stop, distance: distance };
-            }).sort((a, b) => a.distance - b.distance);
-
-            let top5Stops = sortedStops.slice(0, 5);
-
-            displayTop5NearestStops(top5Stops, container);
-        } else {
-            console.log("No se pudo obtener la ubicación.");
-        }
+    getUserLocation(async function(userLocation) {
+        if (!userLocation) return;
+        const stops = await loadBusStops();
+        if (!Array.isArray(stops)) return;
+        const top5 = stops.map(stop => ({...stop, distance: calculateDistance(userLocation, stop.ubicacion)}))
+            .sort((a, b) => a.distance - b.distance).slice(0, 5);
+        displayTop5NearestStops(top5, container, userLocation);
     });
 }
 
-function displayTop5NearestStops(stops, container) {
+function displayTop5NearestStops(stops, container, userLocation) {
     container.innerHTML = '';
-
-    // Añadir cabecera
-    let headerElement = document.createElement('div');
-    headerElement.textContent = 'Paradas cercanas';
-    headerElement.classList.add('autocomplete-header');
-    container.appendChild(headerElement);
-
-    // Añadir spinner de carga mientras se detecta la geolocalización
-    let searchingElement = document.createElement('div');
-    searchingElement.innerHTML = '<div class="spinner"></div>';
-    searchingElement.classList.add('searching-message');
-    container.appendChild(searchingElement);
-
-    getUserLocation(async function(location) {
-        if (location) {
-            const userLocation = location;
-            const busStops = await loadBusStops();
-            
-            let sortedStops = busStops.map(stop => {
-                let distance = calculateDistance(userLocation, stop.ubicacion);
-                return { ...stop, distance: distance };
-            }).sort((a, b) => a.distance - b.distance);
-
-            let top5Stops = sortedStops.slice(0, 5);
-
-            // Eliminar el mensaje de "Buscando..."
-            container.removeChild(searchingElement);
-
-            // Mostrar las paradas
-            displayStops(top5Stops, container);
-        } else {
-            console.log("No se pudo obtener la ubicación.");
-            // Eliminar el mensaje de "Buscando..."
-            container.removeChild(searchingElement);
-        }
-    });
+    const header = document.createElement('div');
+    header.textContent = 'Paradas cercanas';
+    header.classList.add('autocomplete-header');
+    container.appendChild(header);
+    displayStops(stops, container, userLocation);
 }
 
-function displayStops(stops, container) {
+function displayStops(stops, container, userLocation = null) {
     stops.forEach(stop => {
         let resultElement = document.createElement('div');
         let numParadaSpan = document.createElement('span');
@@ -242,7 +204,9 @@ function displayStops(stops, container) {
     moreStopsLink.addEventListener('click', function() {
         displayLoadingSpinner();
         closeAllDialogs(dialogIds);
-        showNearestStops({ coords: { latitude: stops[0].ubicacion.y, longitude: stops[0].ubicacion.x } });
+        const fresh = getFreshKnownLocation();
+        const location = fresh && userLocation && fresh.x === userLocation.x && fresh.y === userLocation.y ? fresh : null;
+        showNearestStops(location ? { coords: { latitude: location.y, longitude: location.x } } : null);
         toogleSidebar();
     });
     container.appendChild(moreStopsLink);
@@ -373,8 +337,7 @@ document.getElementById('lineNumber').addEventListener('focus', async function()
     }
 
     // Encuentra la parada en busStops usando stopNumber
-    const busStops = await loadBusStops();
-    const stopData = busStops.find(stop => stop.parada.numero === stopNumber);
+    const stopData = await resolveStopMetadata(stopNumber);
 
     if (stopData) {
         const lineSuggestions = [
@@ -384,7 +347,10 @@ document.getElementById('lineNumber').addEventListener('focus', async function()
             ...(stopData.lineas.futbol || []), 
             ...(stopData.lineas.buho || []), 
             ...(stopData.lineas.universidad || [])
-        ].map(line => ({ linea: line })); // Convierte cada línea en un objeto
+        ].flatMap(line => {
+            const choices = stopRouteChoices(stopNumber, line, stopData.lineas?.detalle || []);
+            return choices.length ? choices.map(route => ({linea: line, route})) : [{linea: line}];
+        });
 
         displayLineSuggestions(lineSuggestions);
     } else {
@@ -442,12 +408,18 @@ function displayLineSuggestions(buses) {
         let lineElement = document.createElement('span');
         lineElement.classList.add('linea', `linea-${ bus.linea}`);
         lineElement.textContent = bus.linea;
+        paintRoute(lineElement, bus.route);
 
         resultElement.classList.add('line-suggestion');
         resultElement.setAttribute('role', 'button');
         resultElement.setAttribute('tabindex', '0');
         resultElement.setAttribute('aria-label', `Añadir línea ${bus.linea}`);
         resultElement.appendChild(lineElement);
+        if (bus.route) {
+            const description = document.createElement('span');
+            description.textContent = bus.route.nombreLinea || bus.route.operador || routeIdOf(bus.route);
+            resultElement.appendChild(description);
+        }
 
         const addSelectedLine = async function() {
             const stopNumber = getSelectedStopNumber();
@@ -460,7 +432,7 @@ function displayLineSuggestions(buses) {
             }
 
             try {
-                await addBusLine(stopNumber, String(bus.linea));
+                await addBusLine(stopNumber, String(bus.linea), false, routeIdOf(bus.route));
             } finally {
                 updateGlowEffects();
             }

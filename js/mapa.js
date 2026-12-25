@@ -19,31 +19,46 @@ function crearClaseLinea(lineNumber) {
     return normalized ? ` linea-${normalized}` : '';
 }
 
-function crearIconoBus(numeroBus) {
+function crearIconoBus(numeroBus, route = null) {
     const label = String(numeroBus ?? '');
     const labelClass = label.length >= 5
         ? ' bus-icon-long-label'
-        : label.length >= 4
+        : label.length >= 2
             ? ' bus-icon-text-label'
             : '';
 
-    return L.divIcon({
+    const icon = L.divIcon({
         className: 'bus-icon' + crearClaseLinea(numeroBus) + labelClass,
         html: `
-            <div>${label}</div>
+            <div>${escapeRouteHtml(label)}</div>
             <svg class="bus-icon-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
                 <path fill-rule="evenodd" d="M8 3.5h8A2.5 2.5 0 0 1 18.5 6v13h-2v1.5h-2V19h-5v1.5h-2V19h-2V6A2.5 2.5 0 0 1 8 3.5zm0 3v4h8v-4H8z"></path>
             </svg>`,
-        iconSize: [30, 30]
+        iconSize: label.length >= 2 ? [40, 40] : [30, 30]
     });
+    const createIcon = icon.createIcon;
+    icon.createIcon = function(oldIcon) {
+        const element = createIcon.call(this, oldIcon);
+        paintRoute(element, route);
+        element.title = label;
+        element.setAttribute('aria-label', label);
+        const text = element.querySelector('div');
+        if (text) {
+            text.style.maxWidth = '100%';
+            text.style.overflow = 'hidden';
+            text.style.textOverflow = 'ellipsis';
+        }
+        return element;
+    };
+    return icon;
 }
 
-function crearIconoParadaSeguimiento(lineNumber) {
+function crearIconoParadaSeguimiento(lineNumber, route = null) {
     return L.divIcon({
         className: 'ride-map-marker-icon',
         html: `
-            <span class="ride-map-marker ride-map-marker--board${crearClaseLinea(lineNumber)}" aria-hidden="true">
-                <svg viewBox="0 0 24 24" focusable="false">
+            <span class="ride-map-marker ride-map-marker--board${crearClaseLinea(lineNumber)}" style="${routeIconColors(route)}" aria-hidden="true">
+                <svg viewBox="0 0 24 24" focusable="false" style="${routeColors(route) ? 'fill:currentColor' : ''}">
                     <path fill-rule="evenodd" d="M12 21s-6-4.8-6-10a6 6 0 1 1 12 0c0 5.2-6 10-6 10zm0-7.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5z"></path>
                 </svg>
             </span>`,
@@ -156,8 +171,8 @@ async function updateBusMap(busData, paradaData, centerMap) {
                 }
                 // La posición puede no estar disponible todavía, pero la
                 // geometría y las paradas del viaje sí deben mostrarse.
-                actualizarParada(paradaData, busData.lineNumber);
-                addRouteShapesToMap(busData.tripId, busData.lineNumber);
+                actualizarParada(paradaData, busData.lineNumber, busData.route);
+                addRouteShapesToMap(busData.tripId, busData.lineNumber, busData.route);
                 addStopsToMap(busData.tripId, busData.lineNumber);
             } catch (error) {
                 console.error('Error al actualizar el mapa de buses:', error.message);
@@ -235,27 +250,27 @@ let UbicacionUsuarioControl = L.Control.extend({
 
 myMap.addControl(new UbicacionUsuarioControl());
 
-function actualizarParada(paradaData, lineNumber) {
+function actualizarParada(paradaData, lineNumber, route = null) {
     // La parada de subida se mantiene visible también durante el seguimiento:
     // es la referencia espacial del viaje y usa un pin distinto del bus y de
     // la persona. Así sigue siendo útil aunque el GPS no esté disponible.
     if (paradaMarker) {
         // Si ya existe, actualizamos su posición y su popup
         paradaMarker.setLatLng([paradaData.latitud, paradaData.longitud]);
-        paradaMarker.setIcon(crearIconoParadaSeguimiento(lineNumber));
+        paradaMarker.setIcon(crearIconoParadaSeguimiento(lineNumber, route));
         paradaMarker.getPopup().setContent(paradaData.nombre);
     } else {
         // Si no existe, creamos uno nuevo
         paradaMarker = L.marker([paradaData.latitud, paradaData.longitud], {
             title: `Tu parada: ${paradaData.nombre}`,
-            icon: crearIconoParadaSeguimiento(lineNumber)
+            icon: crearIconoParadaSeguimiento(lineNumber, route)
         }).addTo(myMap).bindPopup(paradaData.nombre);
     }
 }
 
 function actualizarBus(lat, lon, busData) {
     // Actualizar o crear el marcador del autobús
-    const nuevoIconoBus = crearIconoBus(busData.lineNumber);
+    const nuevoIconoBus = crearIconoBus(busData.lineNumber, busData.route);
     const trackingActive = document.getElementById('mapContainer')?.classList.contains('ride-tracking-active');
 
     // Mostramos solo los datos que realmente publica el API. LaRegional
@@ -341,7 +356,7 @@ function calculateBearing(lat1, lon1, lat2, lon2) {
 
 let directionIcons = [];
 // Función para dibujar indicadores de dirección para cada segmento de línea en la ruta
-function drawDirectionIndicators(mapName, routeCoordinates, className) {
+function drawDirectionIndicators(mapName, routeCoordinates, className, route = null) {
     if (routeCoordinates.length < 2) {
         console.log('No hay suficientes coordenadas para dibujar indicadores');
         return;
@@ -374,7 +389,7 @@ function drawDirectionIndicators(mapName, routeCoordinates, className) {
         // Crea un marcador en el punto medio del segmento de línea actual, apuntando en la dirección del ángulo calculado
         const directionIcon = L.divIcon({
             className: `direction-icon ${className}`,
-            html: `<div style="transform: rotate(${bearing}deg);">></div>`, // Usa mayor que (>) como icono
+            html: `<div style="transform: rotate(${bearing}deg);${routeIconColors(route)}">></div>`, // Usa mayor que (>) como icono
             iconSize: [10, 10]
         });
 
@@ -388,7 +403,7 @@ function drawDirectionIndicators(mapName, routeCoordinates, className) {
 let currentShapesLayer = null;
 let currentShapesTripId = null;
 // Route shapes de un trip_id al mapa
-async function addRouteShapesToMap(tripId, lineNumber) {
+async function addRouteShapesToMap(tripId, lineNumber, route = null) {
     try {
         // Si el tripId no ha cambiado, no hacemos nada
         if (tripId === currentShapesTripId) {
@@ -414,13 +429,20 @@ async function addRouteShapesToMap(tripId, lineNumber) {
             onEachFeature: (feature, layer) => {
                 if (layer.setStyle) {
                     // Set the class name based on the line number
-                    const className = `linea-${lineNumber}`;
+                    const className = `linea-${String(lineNumber).replace(/[^a-zA-Z0-9_-]/g, '')}`;
                     layer.setStyle({
-                        className: className
+                        className: className,
+                        ...(routeColors(route) ? {color: routeColors(route).background} : {})
                     });
                 }
             }
         }).addTo(myMap);
+        if (routeColors(route)) {
+            currentShapesLayer.eachLayer(layer => {
+                const path = layer.getElement?.();
+                if (path) path.style.stroke = routeColors(route).background;
+            });
+        }
 
         // Extraer coordenadas de shapesData GeoJSON
         let routeCoordinates = [];
@@ -432,9 +454,9 @@ async function addRouteShapesToMap(tripId, lineNumber) {
             }
         }
 
-        const className = `linea-${lineNumber}`;
+        const className = `linea-${String(lineNumber).replace(/[^a-zA-Z0-9_-]/g, '')}`;
         // Pintamos los indicadores de dirección
-        drawDirectionIndicators(myMap, routeCoordinates, className);
+        drawDirectionIndicators(myMap, routeCoordinates, className, route);
     } catch (error) {
         console.error('Error adding route shapes to the map:', error.message);
     }
@@ -625,7 +647,7 @@ function prepararDatosParadas(paradas) {
                 // Si ninguno contiene una letra, los ordena numéricamente
                 return parseInt(a, 10) - parseInt(b, 10);
             }).forEach(linea => {
-                lineasHTML += `<span class="addLineButton linea linea-${linea}" data-stop-number="${parada.parada.numero}" data-line-number="${linea}">${linea}</span>`;
+                lineasHTML += `<span style="${routeIconColors(cachedRouteForCode(parada.parada.numero, linea))}" class="addLineButton linea linea-${linea}" data-stop-number="${parada.parada.numero}" data-line-number="${linea}">${linea}</span>`;
             });
             lineasHTML += '<p>Haga clic en una línea para añadirla a su lista</p></div>';
 
@@ -717,7 +739,7 @@ async function mapaParadasCercanas(paradas, ubicacionUsuarioX, ubicacionUsuarioY
                     let destino = lineasDestinos[linea] || '';
                     lineasHTML += `
                         <div>
-                            <span class="addLineButton linea linea-${linea}" data-stop-number="${feature.properties.numero}" data-line-number="${linea}">${linea}</span><span class="addLineButton destino linea-${linea}" data-stop-number="${feature.properties.numero}" data-line-number="${linea}">${destino}</span>
+                            <span style="${routeIconColors(cachedRouteForCode(feature.properties.numero, linea))}" class="addLineButton linea linea-${linea}" data-stop-number="${feature.properties.numero}" data-line-number="${linea}">${linea}</span><span class="addLineButton destino linea-${linea}" data-stop-number="${feature.properties.numero}" data-line-number="${linea}">${destino}</span>
                             <a href="#" class="mapIcon routeTo" data-dest-name="${feature.properties.nombre}" data-dest-y="${feature.geometry.coordinates[1]}" data-dest-x="${feature.geometry.coordinates[0]}">Cómo llegar a la parada</a>
                         </div>
                     `;

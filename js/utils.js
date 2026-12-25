@@ -58,7 +58,7 @@ function showNotice(lineNumber, message = null) {
 }
 
 // Creación del panel lateral desplegable con info extra de la línea
-async function createInfoPanel(busesProximos, stopNumber, lineNumber, trackingBus = null) {
+async function createInfoPanel(busesProximos, stopNumber, lineNumber, trackingBus = null, routeId = null) {
     let tripId;
     let infoPanel = document.createElement('div');
     infoPanel.className = 'additional-info-panel';
@@ -95,6 +95,7 @@ async function createInfoPanel(busesProximos, stopNumber, lineNumber, trackingBu
                 vehicleId: trackingRealTime?.vehicleId || null,
                 matricula: trackingRealTime?.matricula || null,
                 lineNumber: String(lineNumber),
+                route: trackingBus?.route || null,
                 stopNumber: String(stopNumber),
                 stopName: '',
                 arrivalTime: trackingArrivalTime,
@@ -255,7 +256,7 @@ async function createInfoPanel(busesProximos, stopNumber, lineNumber, trackingBu
     // Añadimos el botón de eliminar al div de actions-buttons
     const removeButton = createButton('remove-button', '&#128465;', function(event) {
         event.stopPropagation(); /* Evitamos otros eventos clic */
-        removeBusLine(stopNumber, lineNumber);
+        removeBusLine(stopNumber, lineNumber, routeId);
     });
     infoPanel.querySelector('.actions-buttons').appendChild(removeButton);
 
@@ -500,8 +501,11 @@ function createStopElement(stopId, container, isSkeleton = false) {
 
 function createBusElement(busId, line, index, stopElement, isSkeleton = false) {
     let busElement = document.createElement('div');
-    busElement.className = `line-info${isSkeleton ? ' skeleton-text' : ''} linea-${line.lineNumber}`;
+    busElement.className = `line-info${isSkeleton ? ' skeleton-text' : ''} linea-${String(line.lineNumber).replace(/[^a-zA-Z0-9_-]/g, '')}`;
     busElement.id = busId;
+    busElement.dataset.stopNumber = String(line.stopNumber ?? '');
+    busElement.dataset.lineNumber = String(line.lineNumber);
+    if (line.routeId) busElement.dataset.routeId = String(line.routeId);
 
     if (index % 2 === 0) {
         busElement.classList.add('highlight');
@@ -602,10 +606,7 @@ function removeObsoleteElements(stops) {
             // Para cada parada existente, verificar las líneas de autobús
             const lineElements = stopElement.querySelectorAll('.line-info');
             lineElements.forEach(lineElement => {
-                const lineId = lineElement.id.split('-')[1]; // Obtiene el número de línea del ID
-
-                // Verificar si la línea existe en los datos actuales de la parada
-                const lineExists = stops[stopId].some(line => line.lineNumber.toString() === lineId);
+                const lineExists = stops[stopId].some(line => favoriteElementId(line) === lineElement.id);
 
                 // Si la línea no existe en los datos actuales, eliminarla del DOM
                 if (!lineExists) {
@@ -1416,7 +1417,7 @@ function mapEvents() {
         if (event.target.matches('.addLineButton')) {
             let stopNumber = event.target.getAttribute('data-stop-number');
             let lineNumber = event.target.getAttribute('data-line-number');
-            await addBusLine(stopNumber, lineNumber, true);
+            await addBusLine(stopNumber, lineNumber, true, event.target.dataset.routeId || null);
         }
     });
 }
@@ -1808,8 +1809,7 @@ async function handleRoute() {
                     const invalidDate = hasDate && !parsedDate;
 
                     try {
-                        const busStops = await loadBusStops();
-                        const stopData = busStops.find(stop => stop.parada.numero === stopNumber);
+                        const stopData = await resolveStopMetadata(stopNumber);
 
                         if (!stopData) {
                             showErrorPopUp('Error: Parada no encontrada o vacía');
@@ -2342,11 +2342,8 @@ function showSkeletonLoader() {
         const fixedStops = JSON.parse(localStorage.getItem('fixedStops') || '[]');
         
         // Crear un objeto para agrupar las líneas por parada
-        const stopLines = busLines.reduce((acc, {stopNumber, lineNumber}) => {
-            if (!acc[stopNumber]) {
-                acc[stopNumber] = new Set();
-            }
-            acc[stopNumber].add(lineNumber);
+        const stopLines = busLines.reduce((acc, line) => {
+            (acc[line.stopNumber] ||= []).push(line);
             return acc;
         }, {});
 
@@ -2372,9 +2369,9 @@ function showSkeletonLoader() {
             const stopElement = createStopElement(stopNumber, busList, true);
             
             // Añadir una línea skeleton por cada línea en esta parada
-            const lines = Array.from(stopLines[stopNumber]);
-            lines.forEach((lineNumber, index) => {
-                createBusElement(`${stopNumber}-${lineNumber}`, {lineNumber}, index, stopElement, true);
+            const lines = stopLines[stopNumber];
+            lines.forEach((line, index) => {
+                createBusElement(favoriteElementId(line), line, index, stopElement, true);
             });
         });
 

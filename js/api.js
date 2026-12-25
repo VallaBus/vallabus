@@ -27,12 +27,12 @@ function canUseFallback(url) {
 }
 
 // Function to handle API calls with fallback logic
-async function fetchApi(url) {
+async function fetchApi(url, allowFallback = true) {
     try {
         const response = await fetch(apiEndPoint + url);
         // If the primary API fails, switch to fallback API
         if (!response.ok) {
-            if (fallbackApiEndPoint && canUseFallback(url)) {
+            if (allowFallback && fallbackApiEndPoint && canUseFallback(url)) {
                 return fetchApiFromFallback(fallbackApiEndPoint + url);
             } else {
                 throw new Error('Both primary and fallback APIs are down');
@@ -42,12 +42,38 @@ async function fetchApi(url) {
         return response;
     } catch (error) {
         // If primary API fails, switch to fallback API
-        if (fallbackApiEndPoint && canUseFallback(url)) {
+        if (allowFallback && fallbackApiEndPoint && canUseFallback(url)) {
             return fetchApiFromFallback(fallbackApiEndPoint + url);
         } else {
             throw new Error('Both primary and fallback APIs are down');
         }
     }
+}
+
+// Explicit favorites must be resolved on the primary API and verified by ID.
+async function fetchRouteSchedule(stopNumber, lineNumber, date = null, routeId = null) {
+    const urlFor = selector => '/v2/parada/' + encodeURIComponent(stopNumber)
+        + (selector ? '/' + encodeURIComponent(selector) : '')
+        + (date ? '/' + encodeURIComponent(date) : '');
+    if (!routeId) {
+        const response = await fetchApi(urlFor(lineNumber));
+        return response.json();
+    }
+
+    async function request(selector) {
+        const response = await fetch(apiEndPoint + urlFor(selector));
+        if (response.status === 400 || response.status === 404) return null;
+        if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
+        const data = await response.json();
+        if (!Array.isArray(data?.lineas)) throw new Error('Respuesta de rutas inválida');
+        return {...data, lineas: selectRouteRows(data, lineNumber, routeId)};
+    }
+
+    const byCode = await request(lineNumber);
+    if (byCode?.lineas.length) return byCode;
+    if (String(lineNumber) === String(routeId)) return byCode || {lineas: []};
+    const byId = await request(routeId);
+    return byId || byCode || {lineas: []};
 }
 
 // Function to handle API calls from fallback API
@@ -95,8 +121,7 @@ const stopsDestinationsCache = {
 // Comprobación de si lineas y paradas existen en los datos del API
 async function stopAndLineExist(stopNumber, lineNumber) {
     // Buscar la parada en busStops usando stopNumber
-    const busStops = await loadBusStops();
-    const stopData = busStops.find(stop => stop.parada.numero === stopNumber);
+    const stopData = await resolveStopMetadata(stopNumber);
 
     if (!stopData) {
         return false; // Si la parada no existe, retorna false
@@ -112,7 +137,7 @@ async function stopAndLineExist(stopNumber, lineNumber) {
         ...(stopData.lineas.universidad || [])
     ];
 
-    const lineExists = allLines.includes(lineNumber);
+    const lineExists = allLines.some(line => String(line) === String(lineNumber)) || stopRouteChoices(stopNumber, lineNumber).length > 0;
 
     return lineExists;
 }
@@ -134,11 +159,12 @@ async function resolveStopMetadata(stopId) {
     if (stopMetadataPending.has(stopId)) return stopMetadataPending.get(stopId);
     const task = (async () => {
         const stops = await loadBusStops();
-        const known = stops.find(stop => stop.parada.numero === stopId);
+        const known = (stops || []).find(stop => stop.parada.numero === stopId);
         if (known) return known;
         const response = await fetchApi(`/v2/parada/${encodeURIComponent(stopId)}`);
         if (!response.ok) return null;
         const data = await response.json();
+        rememberStopRoutes(stopId, data.lineas, true);
         const stop = data.parada?.[0];
         if (!stop) return null;
         return { parada: { numero: stopId, nombre: stop.parada },
@@ -405,37 +431,28 @@ async function fetchSuppressedStops() {
 // Consultamos en el api los horarios programados
 // Podemos perdirselos de sólo una parada
 // O podemos especificar también línea y fecha
-async function fetchScheduledBuses(stopNumber, lineNumber, date) {
+async function fetchScheduledBuses(stopNumber, lineNumber, date, routeId = null) {
 
     const baseCacheKey = `busSchedule_${stopNumber}`;
-    let cacheKey = lineNumber ? `${baseCacheKey}_${lineNumber}` : baseCacheKey;
+    let cacheKey = routeId
+        ? `${baseCacheKey}_route_${encodeURIComponent(String(routeId))}`
+        : lineNumber ? `${baseCacheKey}_${lineNumber}` : baseCacheKey;
     cacheKey += date ? `_${date}` : '';
 
     // Usar caché inteligente si está disponible
     if (window.cacheManager) {
         const cachedData = window.cacheManager.get(cacheKey, 'busSchedule');
-        if (cachedData) {
-            return cachedData;
+        if (cachedData && (!routeId || selectRouteRows(cachedData, lineNumber, routeId).length)) {
+            return routeId ? {...cachedData, lineas: selectRouteRows(cachedData, lineNumber, routeId)} : cachedData;
         }
     }
 
-    // Si no hay datos en caché o están desactualizados, realiza una llamada a la API
     try {
-        let url = `/v2/parada/${stopNumber}`;
-        if (lineNumber) {
-            url += `/${lineNumber}`;
-        }
-        if (date) {
-            url += `/${date}`;
-        }
-        const response = await fetchApi(url);
-        if (!response.ok) {
-            throw new Error(`HTTP error! status: ${response.status}`);
-        }
-        const data = await response.json();
+        const data = await fetchRouteSchedule(stopNumber, lineNumber, date, routeId);
+        rememberStopRoutes(stopNumber, data.lineas, !lineNumber && !routeId);
 
         // Almacena los nuevos datos en el caché
-        if (window.cacheManager) {
+        if (window.cacheManager && (!routeId || data.lineas.length)) {
             window.cacheManager.set(cacheKey, data, 'busSchedule');
         }
         return data;
@@ -466,12 +483,13 @@ async function getBusDestinationsForStop(stopNumber) {
         return stopsDestinationsCache.data[stopNumber];
     }
 
-    const apiUrl = `/v2/parada/${stopNumber}`;
+    const apiUrl = `/v2/parada/${encodeURIComponent(stopNumber)}`;
 
     try {
         const response = await fetchApi(apiUrl);
         const data = await response.json();
 
+        rememberStopRoutes(stopNumber, data.lineas, true);
         let destinations = {};
         if (data.lineas) {
             data.lineas.forEach(linea => {
@@ -546,8 +564,7 @@ async function displayScheduledBuses(stopNumber, date) {
 
     // Si se proporciona una fecha, obtener todas las líneas de la parada y consultar los horarios para cada una
     if (hasRequestedDate) {
-        const busStops = await loadBusStops();
-        const stopData = busStops.find(stop => stop.parada.numero === stopNumber);
+        const stopData = await resolveStopMetadata(stopNumber);
         horariosBuses = { parada: [{ parada: stopData?.parada?.nombre || `Parada ${stopNumber}` }], lineas: [] };
 
         if (stopData && !invalidDateMessage) {
@@ -575,10 +592,12 @@ async function displayScheduledBuses(stopNumber, date) {
                             hasScheduledService = true;
                         }
                         horarios.forEach(horario => {
-                            const key = `${bus.linea}-${horario.destino}`;
+                            const key = JSON.stringify([routeIdOf(bus) || bus.linea, horario.destino]);
                             if (!groupedHorarios[key]) {
                                 groupedHorarios[key] = {
                                     linea: bus.linea,
+                                    routeId: routeIdOf(bus),
+                                    route: bus,
                                     destino: horario.destino,
                                     horarios: []
                                 };
@@ -587,9 +606,11 @@ async function displayScheduledBuses(stopNumber, date) {
                         });
 
                         // Si no hay horarios para esta línea, al menos se crea una entrada con un array vacío
-                        if (horarios.length === 0 && !groupedHorarios[`${bus.linea}-${bus.destino}`]) {
-                            groupedHorarios[`${bus.linea}-${bus.destino}`] = {
+                        if (horarios.length === 0 && !groupedHorarios[JSON.stringify([routeIdOf(bus) || bus.linea, bus.destino])]) {
+                            groupedHorarios[JSON.stringify([routeIdOf(bus) || bus.linea, bus.destino])] = {
                                 linea: bus.linea,
+                                routeId: routeIdOf(bus),
+                                route: bus,
                                 destino: bus.destino,
                                 horarios: []
                             };
@@ -605,10 +626,12 @@ async function displayScheduledBuses(stopNumber, date) {
             horariosBuses.lineas.forEach(bus => {
                 const horarios = Array.isArray(bus.horarios) ? bus.horarios : [];
                 horarios.forEach(horario => {
-                    const key = `${bus.linea}-${horario.destino}`;
+                    const key = JSON.stringify([routeIdOf(bus) || bus.linea, horario.destino]);
                     if (!groupedHorarios[key]) {
                         groupedHorarios[key] = {
                             linea: bus.linea,
+                            routeId: routeIdOf(bus),
+                            route: bus,
                             destino: horario.destino,
                             horarios: []
                         };
@@ -701,16 +724,15 @@ async function displayScheduledBuses(stopNumber, date) {
     }
 
     // Mostramos las líneas disponibles en la cabecera a modo de índice
-    Object.values(orderedHorarios).forEach(linea => {
-        horariosElement.innerHTML += `<a href="#linea-${linea.linea}"><span class="indice-linea linea-${linea.linea}" data-stop-number="${stopNumber}" data-line-number="${linea.linea}">${linea.linea}</span></a>`;
+    orderedHorarios.forEach((group, index) => {
+        horariosElement.innerHTML += `<a href="#linea-schedule-group-${index}"><span class="indice-linea linea-${escapeRouteHtml(String(group.linea).replace(/[^a-zA-Z0-9_-]/g, ''))}" style="${routeIconColors(group.route)}">${escapeRouteHtml(group.linea)}</span></a>`;
     });
 
-    // Mostrar los horarios agrupados
-    orderedHorarios.forEach(group => {
+    orderedHorarios.forEach((group, index) => {
         horariosElement.innerHTML += `
-            <div id="linea-${group.linea}" class="linea-${group.linea}">
-                <h3 class="addLineButton" data-stop-number="${stopNumber}" data-line-number="${group.linea}">${group.linea}</h3>
-                <p class="destino">${group.destino}</p>
+            <div id="linea-schedule-group-${index}" class="linea-${escapeRouteHtml(String(group.linea).replace(/[^a-zA-Z0-9_-]/g, ''))}">
+                <h3 class="addLineButton" style="${routeIconColors(group.route)}" data-stop-number="${escapeRouteHtml(stopNumber)}" data-line-number="${escapeRouteHtml(group.linea)}" data-route-id="${escapeRouteHtml(group.routeId || '')}">${escapeRouteHtml(group.linea)}</h3>
+                <p class="destino">${escapeRouteHtml(group.destino)}</p>
         `;
         if (group.horarios.length === 0) {
             horariosElement.innerHTML += '<p class="hora">No hay horarios programados para esta fecha</p>';
@@ -732,10 +754,10 @@ async function displayScheduledBuses(stopNumber, date) {
     // Agregar líneas sin horarios
     if (horariosBuses && horariosBuses.lineas) {
         horariosBuses.lineas.forEach(bus => {
-            if (!groupedHorarios[`${bus.linea}-${bus.destino}`]) {
+            if (!(bus.horarios || []).length && !groupedHorarios[JSON.stringify([routeIdOf(bus) || bus.linea, bus.destino])]) {
                 horariosElement.innerHTML += `
                     <div class="linea-${bus.linea}">
-                        <h3 class="addLineButton" data-stop-number="${stopNumber}" data-line-number="${bus.linea}">${bus.linea}</h3>
+                        <h3 class="addLineButton" data-stop-number="${stopNumber}" data-line-number="${escapeRouteHtml(bus.linea)}" data-route-id="${escapeRouteHtml(routeIdOf(bus) || '')}">${escapeRouteHtml(bus.linea)}</h3>
                         <p class="destino">${bus.destino}</p>
                         <p class="hora">No hay horarios programados para esta fecha</p>
                     </div>
@@ -764,13 +786,13 @@ async function displayScheduledBuses(stopNumber, date) {
  * 
  * @throws {Error} Si no se proporciona una parada o línea válida.
  */
-async function addBusLine(stopNumber, lineNumber, confirm = false) {
+async function addBusLine(stopNumber, lineNumber, confirm = false, routeId = null) {
 
     let busLines = localStorage.getItem('busLines') ? JSON.parse(localStorage.getItem('busLines')) : [];
 
     // Buscar la parada en busStops usando stopNumber
     const busStops = await loadBusStops();
-    const stopData = busStops.find(stop => stop.parada.numero === stopNumber);
+    const stopData = await resolveStopMetadata(stopNumber);
 
     // Si se ha proporcionado solo la línea
     if (!stopNumber && lineNumber) {
@@ -795,7 +817,18 @@ async function addBusLine(stopNumber, lineNumber, confirm = false) {
             }
         }
 
-        const existsInApi = await stopAndLineExist(stopNumber, lineNumber);
+        if (!routeId && !routeMetadataByStop.has(String(stopNumber))) {
+            await getBusDestinationsForStop(stopNumber);
+        }
+        const choices = stopRouteChoices(stopNumber, lineNumber, stopData.lineas?.detalle || []);
+        if (!routeId && choices.length > 1) {
+            await showLineSelectionDialog(stopData, lineNumber);
+            return;
+        }
+        if (!routeId && choices.length === 1) routeId = routeIdOf(choices[0]);
+        const existsInApi = routeId
+            ? choices.some(route => routeIdOf(route) === String(routeId))
+            : await stopAndLineExist(stopNumber, lineNumber);
 
         // Si no existe la combinación linea + parada mostrar error
         if (!existsInApi) {
@@ -805,11 +838,11 @@ async function addBusLine(stopNumber, lineNumber, confirm = false) {
 
         if (stopNumber && lineNumber) {
             const exists = busLines.some(function (line) {
-                return line.stopNumber === stopNumber && line.lineNumber === lineNumber;
+                return favoriteKey(line) === favoriteKey({stopNumber, lineNumber, routeId});
             });
             // Si no la tenemos ya guardada, la guardamos y creamos
             if (!exists) {
-                busLines.push({ stopNumber: stopNumber, lineNumber: lineNumber });
+                busLines.push({ stopNumber, lineNumber, ...(routeId ? { routeId: String(routeId) } : {}) });
                 saveBusLines(busLines);
                 updateBusList(false);
 
@@ -834,7 +867,7 @@ async function addBusLine(stopNumber, lineNumber, confirm = false) {
     }
 }
 
-async function showLineSelectionDialog(stopData) {
+async function showLineSelectionDialog(stopData, onlyCode = null) {
     displayLoadingSpinner();
     const dialog = document.createElement('div');
     dialog.id = 'lineSelectionDialog';
@@ -874,18 +907,23 @@ async function showLineSelectionDialog(stopData) {
     // Obtener los destinos de las líneas
     const destinations = await getBusDestinationsForStop(stopData.parada.numero);
 
-    allLines.forEach(line => {
-        const lineDestinations = destinations[line] || ['Destino desconocido'];
-        const destinationText = lineDestinations.join(' / ');
+    const options = [];
+    for (const line of (onlyCode ? [onlyCode] : [...new Set(allLines)])) {
+        const choices = stopRouteChoices(stopData.parada.numero, line, stopData.lineas?.detalle || []);
+        if (choices.length) {
+            choices.forEach(route => options.push({ line: String(line), route }));
+        } else options.push({ line: String(line), route: null });
+    }
+    options.forEach(({line, route}, index) => {
+        const description = route?.nombreLinea || route?.operador || (destinations[line] || ['Destino desconocido']).join(' / ');
         dialogContent += `
             <label class="line-pill">
-                <input type="checkbox" name="line" value="${line}">
-                <span class="pill-content linea-${line}">
-                    <span class="line-number">${line}</span>
-                    <span class="line-destination">${destinationText}</span>
+                <input type="checkbox" name="line" value="${index}">
+                <span class="pill-content linea-${escapeRouteHtml(line.replace(/[^a-zA-Z0-9_-]/g, ''))}">
+                    <span class="line-number">${escapeRouteHtml(line)}</span>
+                    <span class="line-destination">${escapeRouteHtml(description)}</span>
                 </span>
-            </label>
-        `;
+            </label>`;
     });
 
     dialogContent += `
@@ -899,6 +937,7 @@ async function showLineSelectionDialog(stopData) {
 
     dialog.innerHTML = dialogContent;
     document.body.appendChild(dialog);
+    dialog.querySelectorAll('.pill-content').forEach((pill, index) => paintRoute(pill, options[index].route));
 
     const addSelectedLinesButton = document.getElementById('addSelectedLines');
 
@@ -914,14 +953,14 @@ async function showLineSelectionDialog(stopData) {
     });
 
     document.getElementById('addAllLines').addEventListener('click', () => {
-        addAllLinesForStop(stopData);
+        addSelectedLinesForStop(stopData, options);
         document.body.removeChild(dialog);
     });
 
     // Asegurarse de que el botón existe antes de añadir el event listener
     if (addSelectedLinesButton) {
         addSelectedLinesButton.addEventListener('click', () => {
-            const selectedLines = Array.from(dialog.querySelectorAll('input[name="line"]:checked')).map(cb => cb.value);
+            const selectedLines = Array.from(dialog.querySelectorAll('input[name="line"]:checked')).map(cb => options[Number(cb.value)]);
             addSelectedLinesForStop(stopData, selectedLines);
             document.body.removeChild(dialog);
         });
@@ -989,10 +1028,11 @@ function addAllLinesForStop(stopData) {
 function addSelectedLinesForStop(stopData, selectedLines) {
     let busLines = localStorage.getItem('busLines') ? JSON.parse(localStorage.getItem('busLines')) : [];
 
-    selectedLines.forEach(line => {
-        if (!busLines.some(bl => bl.stopNumber === stopData.parada.numero && bl.lineNumber === line)) {
-            busLines.push({ stopNumber: stopData.parada.numero, lineNumber: line });
-        }
+    selectedLines.forEach(option => {
+        const lineNumber = typeof option === 'string' ? option : option.line;
+        const routeId = typeof option === 'string' ? null : routeIdOf(option.route);
+        const line = { stopNumber: stopData.parada.numero, lineNumber, ...(routeId ? {routeId} : {}) };
+        if (!busLines.some(saved => favoriteKey(saved) === favoriteKey(line))) busLines.push(line);
     });
 
     saveBusLines(busLines);
@@ -1211,7 +1251,7 @@ async function updateBusList(isInitialLoad = false) {
 
             // OPTIMIZACIÓN 1: Crear elementos y preparar promesas para paralelización
             const busTimePromises = sortedLines.map((line, index) => {
-                const busId = stopId + '-' + line.lineNumber;
+                const busId = favoriteElementId(line);
                 let busElement = document.getElementById(busId);
                 // Solo creamos las líneas que no estaban creadas previamente
                 if (!busElement) {
@@ -1242,7 +1282,7 @@ async function updateBusList(isInitialLoad = false) {
                 }
 
                 // Devolver la promesa de fetchBusTime junto con el elemento
-                return fetchBusTime(line.stopNumber, line.lineNumber, busElement, allAlerts)
+                return fetchBusTime(line.stopNumber, line.lineNumber, busElement, allAlerts, line.routeId)
                     .then(() => {
                         busElement.classList.remove('skeleton', 'skeleton-text');
                     })
@@ -1539,7 +1579,7 @@ function renderBusDataUnavailable(lineItem, lineNumber, alertIcon = '', message 
     lineItem.classList.add('no-data');
     lineItem.innerHTML = `
             <div class="linea">
-                <h3>${lineNumber}</h3>
+                <h3>${escapeRouteHtml(lineNumber)}</h3>
             </div>
             <div class="trip-info">
                 <div class="ocupacion"></div>
@@ -1556,10 +1596,8 @@ function renderBusDataUnavailable(lineItem, lineNumber, alertIcon = '', message 
         `;
 }
 
-async function fetchBusTime(stopNumber, lineNumber, lineItem, allAlerts) {
+async function fetchBusTime(stopNumber, lineNumber, lineItem, allAlerts, routeId = null) {
     // URL del API con estáticos y tiempo real
-    const apiUrl = '/v2/parada/' + stopNumber + '/' + lineNumber;
-
     // Recuperamos si hay alertas para esa linea
     const busLineAlerts = filterBusAlerts(allAlerts, lineNumber);
     updateLineAlerts(lineNumber, busLineAlerts);
@@ -1569,18 +1607,31 @@ async function fetchBusTime(stopNumber, lineNumber, lineItem, allAlerts) {
     let busMasCercano = null;
 
     try {
-        const response = await fetchApi(apiUrl);
-        const scheduledData = await response.json();
+        const scheduledData = await fetchRouteSchedule(stopNumber, lineNumber, null, routeId);
         lineItem.classList.remove('no-data');
 
         // Agrupar los datos por trip_id para una mejor búsqueda
-        const combinedData = combineBusData(scheduledData);
+        rememberStopRoutes(stopNumber, scheduledData.lineas);
+        const selectedRows = selectRouteRows(scheduledData, lineNumber, routeId);
+        if (!selectedRows.length) {
+            const ids = new Set((scheduledData.lineas || []).filter(r => String(r.linea) === String(lineNumber) || routeCodeOf(r) === String(lineNumber)).map(routeIdOf).filter(Boolean));
+            const message = !routeId && ids.size > 1
+                ? 'Sin datos inequívocos. Añade la ruta concreta desde el selector.'
+                : 'Sin datos para esta ruta';
+            renderBusDataUnavailable(lineItem, lineNumber, alertIcon, message);
+            removeExistingEventListeners(lineItem);
+            addEventListeners(lineItem, {}, lineNumber, stopNumber);
+            lineItem.appendChild(await createInfoPanel([], stopNumber, lineNumber, null, routeId));
+            return;
+        }
+        const effectiveRouteId = routeId || routeIdOf(selectedRows[0]);
+        const combinedData = combineBusData({lineas: selectedRows}, lineNumber, effectiveRouteId);
         let busesLinea = combinedData[lineNumber];
 
         // Si no hay datos para esa línea, no hacemos nada
         if (busesLinea) {
             // Filtrar y encontrar el bus más cercano para la línea específica
-            busMasCercano = await elegirBusMasCercano(busesLinea, stopNumber, lineNumber);
+            busMasCercano = await elegirBusMasCercano(busesLinea, stopNumber, lineNumber, routeId, effectiveRouteId);
 
             if (busMasCercano) {
                 let horaLlegada;
@@ -1632,7 +1683,7 @@ async function fetchBusTime(stopNumber, lineNumber, lineItem, allAlerts) {
                 }
 
                 // Obtener los próximos 2 buses
-                busesProximos = await getNextBuses(busMasCercano, busesLinea, stopNumber, lineNumber, 2);
+                busesProximos = await getNextBuses(busMasCercano, busesLinea, stopNumber, lineNumber, 2, routeId, effectiveRouteId);
 
                 // Si hay datos en tiempo real, usarlos, de lo contrario, usar los programados
                 if (busMasCercano.realTime && busMasCercano.realTime.fechaHoraLlegada) {
@@ -1775,7 +1826,7 @@ async function fetchBusTime(stopNumber, lineNumber, lineItem, allAlerts) {
                 // Actualizar el HTML con los datos del bus más cercano
                 lineItem.innerHTML = `
                     <div class="linea" data-trip-id="${tripId}" data-vehicle-id="${vehicleId}" data-matricula="${matricula}">
-                        <h3>${lineNumber}</h3>
+                        <h3>${escapeRouteHtml(lineNumber)}</h3>
                     </div>
                     <div class="trip-info">
                         <div class="ocupacion ${ocupacionClass}" title="${ocupacionDescription}">${ocupacionDescription}</div>
@@ -1795,7 +1846,7 @@ async function fetchBusTime(stopNumber, lineNumber, lineItem, allAlerts) {
                 if (estado && estado == 'SKIPPED') {
                     lineItem.innerHTML = `
                     <div class="linea" data-trip-id="${tripId}" data-vehicle-id="${vehicleId}" data-matricula="${matricula}">
-                        <h3>${lineNumber}</h3>
+                        <h3>${escapeRouteHtml(lineNumber)}</h3>
                     </div>
                     <div class="trip-info">
                         <div class="ocupacion ${ocupacionClass}" title="${ocupacionDescription}">${ocupacionDescription}</div>
@@ -1841,7 +1892,7 @@ async function fetchBusTime(stopNumber, lineNumber, lineItem, allAlerts) {
                 }
                 lineItem.innerHTML = `
                     <div class="linea">
-                        <h3>${lineNumber}</h3>
+                        <h3>${escapeRouteHtml(lineNumber)}</h3>
                     </div>
                     <div class="trip-info">
                         <div class="ocupacion"></div>
@@ -1858,13 +1909,10 @@ async function fetchBusTime(stopNumber, lineNumber, lineItem, allAlerts) {
                 `;
             }
         } else {
-            let destino = "";
-            if (scheduledData.lineas && scheduledData.lineas[0] && scheduledData.lineas[0].destino) {
-                destino = scheduledData.lineas[0].destino;
-            }
+            let destino = selectedRows[0]?.destino || "";
             lineItem.innerHTML = `
                     <div class="linea">
-                        <h3>${lineNumber}</h3>
+                        <h3>${escapeRouteHtml(lineNumber)}</h3>
                     </div>
                     <div class="trip-info">
                         <div class="ocupacion"></div>
@@ -1885,10 +1933,11 @@ async function fetchBusTime(stopNumber, lineNumber, lineItem, allAlerts) {
         removeExistingEventListeners(lineItem);
 
         // Eventos click a diferentes elementos generados dinámicamente
-        addEventListeners(lineItem, scheduledData, lineNumber, stopNumber);
+        paintRoute(lineItem.querySelector('.linea'), busMasCercano?.route || selectedRows[0]);
+        addEventListeners(lineItem, { ...scheduledData, lineas: selectedRows }, lineNumber, stopNumber, busMasCercano?.route);
 
         // Creamos el panel informativo desplegable
-        const infoPanel = await createInfoPanel(busesProximos, stopNumber, lineNumber, busMasCercano);
+        const infoPanel = await createInfoPanel(busesProximos, stopNumber, lineNumber, busMasCercano, routeId);
         lineItem.appendChild(infoPanel);
 
     } catch (error) {
@@ -1901,7 +1950,7 @@ async function fetchBusTime(stopNumber, lineNumber, lineItem, allAlerts) {
         removeExistingEventListeners(lineItem);
         addEventListeners(lineItem, {}, lineNumber, stopNumber);
 
-        const infoPanel = await createInfoPanel(busesProximos, stopNumber, lineNumber, null);
+        const infoPanel = await createInfoPanel(busesProximos, stopNumber, lineNumber, null, routeId);
         lineItem.appendChild(infoPanel);
     };
 }
@@ -2028,7 +2077,7 @@ function openTripMap(busData, paradaData, options = {}) {
 
 window.openTripMap = openTripMap;
 
-function addEventListeners(lineItem, scheduledData, lineNumber, stopNumber) {
+function addEventListeners(lineItem, scheduledData, lineNumber, stopNumber, route = null) {
     // Add alert icon listener
     const alertIcon = lineItem.querySelector('.alert-icon');
     if (alertIcon) {
@@ -2066,8 +2115,7 @@ function addEventListeners(lineItem, scheduledData, lineNumber, stopNumber) {
         }, 300);
 
         if (tripId && tripId !== 'undefined' && tripId !== 'null') {
-            const lineData = scheduledData?.lineas?.find(line => String(line.linea) === String(lineNumber))
-                || scheduledData?.lineas?.[0];
+            const lineData = route || scheduledData?.lineas?.find(line => String(line.linea) === String(lineNumber));
             const scheduledTrip = lineData?.horarios?.find(schedule => String(schedule.trip_id) === String(tripId));
             const realtimeTrip = lineData?.realtime?.find(realtime => String(realtime.trip_id) === String(tripId));
             const paradaData = {
@@ -2082,6 +2130,7 @@ function addEventListeners(lineItem, scheduledData, lineNumber, stopNumber) {
                 matricula: matricula,
                 vehicleId: vehicleId,
                 lineNumber: lineNumber,
+                route: lineData,
                 stopNumber: stopNumber,
                 stopName: paradaData.nombre,
                 arrivalLabel: this.querySelector('.horaLlegada')?.textContent.trim() || '',
@@ -2115,12 +2164,13 @@ function addEventListeners(lineItem, scheduledData, lineNumber, stopNumber) {
  * 
  * @throws {Error} Si no se proporciona un objeto válido de datos programados.
  */
-function combineBusData(scheduledData) {
+function combineBusData(scheduledData, requestedCode = null, routeId = null) {
+    if (requestedCode !== null) scheduledData = {lineas: selectRouteRows(scheduledData, requestedCode, routeId)};
     let combined = {};
 
     // Procesar los datos programados
     scheduledData.lineas.forEach(bus => {
-        const linea = bus.linea;
+        const linea = requestedCode ?? bus.linea;
         if (!combined[linea]) {
             combined[linea] = {};
         }
@@ -2131,6 +2181,7 @@ function combineBusData(scheduledData) {
                 if (!combined[linea][schedule.trip_id]) {
                     combined[linea][schedule.trip_id] = { scheduled: null, realTime: null };
                 }
+                combined[linea][schedule.trip_id].route = bus;
                 combined[linea][schedule.trip_id].scheduled = {
                     llegada: schedule.llegada,
                     fechaHoraLlegada: schedule.fechaHoraLlegada,
@@ -2153,6 +2204,7 @@ function combineBusData(scheduledData) {
                     };
                 }
 
+                combined[linea][realtime.trip_id].route = bus;
                 combined[linea][realtime.trip_id].realTime = {
                     llegada: realtime.llegada,
                     fechaHoraLlegada: realtime.fechaHoraLlegada,
@@ -2221,7 +2273,7 @@ function combineBusDataFromTwoDays(day1Data, day2Data) {
  * 
  * @throws {Error} Si no se proporciona un objeto válido de buses.
  */
-async function elegirBusMasCercano(buses, stopNumber, lineNumber) {
+async function elegirBusMasCercano(buses, stopNumber, lineNumber, routeId = null, identityId = routeId) {
     if (!buses) return null;
 
     let busMasCercanoHoy = null;
@@ -2262,10 +2314,10 @@ async function elegirBusMasCercano(buses, stopNumber, lineNumber) {
     if (currentHour >= 0 && currentHour < 5) {
         // Consultar primero los buses programados del día anterior por si hay buses nocturnos
         // se consideran nocturnos si llegan entre las 0:00 y las 5:00
-        const busesYesterdayData = await fetchScheduledBuses(stopNumber, lineNumber, yesterdayDate);
-        const busesYesterday = combineBusData(busesYesterdayData);
+        const busesYesterdayData = await fetchScheduledBuses(stopNumber, lineNumber, yesterdayDate, routeId);
+        const busesYesterday = combineBusData(busesYesterdayData || {lineas: []}, lineNumber, identityId);
         // Agrupar los datos de ayer y hoy por trip_id
-        const combinedData = combineBusDataFromTwoDays(buses, busesYesterday[lineNumber]);
+        const combinedData = combineBusDataFromTwoDays(buses, busesYesterday[lineNumber] || {});
         if (combinedData) {
             busMasCercanoHoy = buscarBusMasCercano(combinedData);
         }
@@ -2292,9 +2344,9 @@ async function elegirBusMasCercano(buses, stopNumber, lineNumber) {
         for (let i = 1; i <= maxDaysToLookAhead; i++) {
             const futureDate = getFutureDate(i);
             // Realizar una llamada a la API para obtener los buses programados de i días en el futuro
-            const scheduledBusesFuture = await fetchScheduledBuses(stopNumber, lineNumber, futureDate);
+            const scheduledBusesFuture = await fetchScheduledBuses(stopNumber, lineNumber, futureDate, routeId);
             // Agrupar los datos por trip_id para una mejor búsqueda
-            const combinedData = combineBusData(scheduledBusesFuture);
+            const combinedData = combineBusData(scheduledBusesFuture || {lineas: []}, lineNumber, identityId);
             let busesLinea = combinedData[lineNumber];
             if (busesLinea) {
                 busMasCercanoHoy = buscarBusMasCercano(busesLinea);
@@ -2305,6 +2357,7 @@ async function elegirBusMasCercano(buses, stopNumber, lineNumber) {
 
     return busMasCercanoHoy ? {
         trip_id: busMasCercanoHoy.realTime ? busMasCercanoHoy.realTime.tripId : busMasCercanoHoy.scheduled.tripId,
+        route: busMasCercanoHoy.route,
         destination: busMasCercanoHoy.scheduled ? busMasCercanoHoy.scheduled.destino : '',
         scheduled: busMasCercanoHoy.scheduled,
         realTime: busMasCercanoHoy.realTime
@@ -2326,7 +2379,7 @@ async function elegirBusMasCercano(buses, stopNumber, lineNumber) {
  * 
  * @throws {Error} Si no se proporciona un objeto válido de buses.
  */
-async function getNextBuses(busMasCercano, busesLinea, stopNumber, lineNumber, numBuses) {
+async function getNextBuses(busMasCercano, busesLinea, stopNumber, lineNumber, numBuses, routeId = null, identityId = routeId) {
     let futureData;
     // Convertir busesLinea a un array
     let busesArray = Object.values(busesLinea);
@@ -2368,9 +2421,9 @@ async function getNextBuses(busMasCercano, busesLinea, stopNumber, lineNumber, n
             dateToFetch = getFormattedDate(busMasCercanoDate);
         }
 
-        const scheduledBusesFuture = await fetchScheduledBuses(stopNumber, lineNumber, dateToFetch);
+        const scheduledBusesFuture = await fetchScheduledBuses(stopNumber, lineNumber, dateToFetch, routeId);
         // Agrupar los datos por trip_id para una mejor búsqueda
-        const combinedData = combineBusData(scheduledBusesFuture);
+        const combinedData = combineBusData(scheduledBusesFuture || {lineas: []}, lineNumber, identityId);
         let busesLineaFuture = combinedData[lineNumber];
         if (busesLineaFuture) {
             busesArray = Object.values(busesLineaFuture);
@@ -2425,7 +2478,7 @@ async function getNextBuses(busMasCercano, busesLinea, stopNumber, lineNumber, n
  * 
  * @throws {Error} Si no se proporciona un número de parada o línea.
  */
-function removeBusLine(stopNumber, lineNumber) {
+function removeBusLine(stopNumber, lineNumber, routeId = null) {
 
     let avisoBorrado = `¿Seguro que quieres borrar la línea ${lineNumber} de la parada ${stopNumber}?`;
 
@@ -2434,7 +2487,7 @@ function removeBusLine(stopNumber, lineNumber) {
 
     if (confirm(avisoBorrado)) {
         busLines = busLines.filter(function (line) {
-            return !(line.stopNumber === stopNumber && line.lineNumber === lineNumber);
+            return favoriteKey(line) !== favoriteKey({stopNumber, lineNumber, routeId});
         });
 
         // Comprobar si quedan líneas para esa parada
@@ -2569,6 +2622,7 @@ async function loadBusStops() {
         const cachedData = window.cacheManager.get(cacheKey, 'busStops');
         if (cachedData) {
             busStops = cachedData;
+            rememberDiscoveryRoutes(busStops);
             return busStops;
         }
     }
@@ -2582,6 +2636,7 @@ async function loadBusStops() {
         }
         const data = await response.json();
         busStops = data;
+        rememberDiscoveryRoutes(busStops);
 
         // Guardar datos nuevos en el cache
         if (window.cacheManager) {
@@ -2825,7 +2880,7 @@ async function displayNearestStopsResults(stops, bikeStops, userLocation, option
             let destino = lineasDestinos[linea] || '';
             return `
                 <div>
-                    <span class="addLineButton linea-${linea}" data-stop-number="${stop.parada.numero}" data-line-number="${linea}">${linea}</span><span class="addLineButton destino linea-${linea}" data-stop-number="${stop.parada.numero}" data-line-number="${linea}">${destino}</span>
+                    <span style="${routeIconColors(cachedRouteForCode(stop.parada.numero, linea))}" class="addLineButton linea-${escapeRouteHtml(String(linea).replace(/[^a-zA-Z0-9_-]/g, ''))}" data-stop-number="${escapeRouteHtml(stop.parada.numero)}" data-line-number="${linea}">${linea}</span><span class="addLineButton destino linea-${linea}" data-stop-number="${stop.parada.numero}" data-line-number="${linea}">${destino}</span>
                 </div>
             `;
         }).join(" ");
