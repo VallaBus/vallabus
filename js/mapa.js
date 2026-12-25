@@ -19,6 +19,36 @@ function crearClaseLinea(lineNumber) {
     return normalized ? ` linea-${normalized}` : '';
 }
 
+// Correspondences on map popups use the same validated GTFS colors as cards.
+function popupRouteChoices(stopNumber, lineNumber, selectedRoute = null) {
+    const choices = stopRouteChoices(stopNumber, lineNumber);
+    if (!choices.length) {
+        const isSelected = selectedRoute && (String(selectedRoute.linea) === String(lineNumber) ||
+            routeCodeOf(selectedRoute) === String(lineNumber));
+        // Older catalogues have no identity details. Preserve their original
+        // click-by-code behavior even if this trip supplies an exact color.
+        return [{route:isSelected ? selectedRoute : null, routeId:null}];
+    }
+    return choices.map(choice => {
+        const id = routeIdOf(choice);
+        let route = choice;
+        if (id && routeIdOf(selectedRoute) === id && routeColors(selectedRoute)) route = {...choice,colorLinea:selectedRoute.colorLinea,colorTexto:selectedRoute.colorTexto};
+        else if (id && !routeColors(route)) {
+            const known = [...routeMetadataByStop.values()].map(cache => cache.get(id)).filter(row => routeColors(row));
+            const pairs = new Set(known.map(row => JSON.stringify(routeColors(row))));
+            if (pairs.size === 1) route = {...choice,colorLinea:known[0].colorLinea,colorTexto:known[0].colorTexto};
+        }
+        return {route, routeId:id, ambiguous:choices.length > 1};
+    });
+}
+
+function popupRouteBadge(stopNumber, lineNumber, choice) {
+    const attrs = `data-stop-number="${escapeRouteHtml(stopNumber)}" data-line-number="${escapeRouteHtml(lineNumber)}"${choice.routeId ? ` data-route-id="${escapeRouteHtml(choice.routeId)}"` : ''}`;
+    const colors = routeIconColors(choice.route);
+    const lineClass = choice.ambiguous && !colors ? '' : crearClaseLinea(lineNumber);
+    return `<span style="${colors}" class="addLineButton linea${lineClass}" ${attrs}>${escapeRouteHtml(lineNumber)}</span>`;
+}
+
 function crearIconoBus(numeroBus, route = null) {
     const label = String(numeroBus ?? '');
     const labelClass = label.length >= 5
@@ -196,7 +226,7 @@ async function updateBusMap(busData, paradaData, centerMap, session = mapSession
             .finally(() => { session.shapesLoading = null; });
     }
     if (!session.stopsLoading && currentTripId !== session.tripId) {
-        session.stopsLoading = addStopsToMap(session.tripId, busData.lineNumber, session)
+        session.stopsLoading = addStopsToMap(session.tripId, busData.lineNumber, session, busData.route)
             .finally(() => { session.stopsLoading = null; });
     }
     session.refresh = (async () => {
@@ -527,7 +557,7 @@ let currentStopsLayer = null;
 let currentTripId = null;
 
 // Función para añadir paradas de un trip_id al mapa
-async function addStopsToMap(tripId, lineNumber, session) {
+async function addStopsToMap(tripId, lineNumber, session, selectedRoute = null) {
     try {
         // Only update stops if the tripId has changed
         if (tripId !== currentTripId) {
@@ -564,8 +594,10 @@ async function addStopsToMap(tripId, lineNumber, session) {
                     let lineasHTML = '<div id="lineas-correspondencia">';
                     // Iteramos por las líneas de la parada y las añadimos
                     if (busLines[stopCode]) {
-                        busLines[stopCode].forEach(lineNumber => {
-                            lineasHTML += `<span class="addLineButton linea linea-${lineNumber}" data-stop-number="${stopCode}" data-line-number="${lineNumber}">${lineNumber}</span>`;
+                        [...new Set(busLines[stopCode])].forEach(lineNumber => {
+                            popupRouteChoices(stopCode, lineNumber, selectedRoute).forEach(choice => {
+                                lineasHTML += popupRouteBadge(stopCode, lineNumber, choice);
+                            });
                         });
                     }
                     lineasHTML += '</div>';
@@ -672,7 +704,7 @@ function prepararDatosParadas(paradas) {
         features: paradas.map(parada => {
             // Generar el HTML para el listado de líneas
             let lineasHTML = '<div id="lineas-correspondencia">';
-            parada.lineas.ordinarias.sort((a, b) => {
+            const sortedLines = [...new Set(parada.lineas.ordinarias)].sort((a, b) => {
                 // Comprueba si 'a' y 'b' contienen una letra
                 const aHasLetter = /[a-zA-Z]/.test(a);
                 const bHasLetter = /[a-zA-Z]/.test(b);
@@ -691,8 +723,11 @@ function prepararDatosParadas(paradas) {
                 }
                 // Si ninguno contiene una letra, los ordena numéricamente
                 return parseInt(a, 10) - parseInt(b, 10);
-            }).forEach(linea => {
-                lineasHTML += `<span style="${routeIconColors(cachedRouteForCode(parada.parada.numero, linea))}" class="addLineButton linea linea-${linea}" data-stop-number="${parada.parada.numero}" data-line-number="${linea}">${linea}</span>`;
+            });
+            sortedLines.forEach(linea => {
+                popupRouteChoices(parada.parada.numero, linea).forEach(choice => {
+                    lineasHTML += popupRouteBadge(parada.parada.numero, linea, choice);
+                });
             });
             lineasHTML += '<p>Haga clic en una línea para añadirla a su lista</p></div>';
 
@@ -702,7 +737,7 @@ function prepararDatosParadas(paradas) {
                     nombre: parada.parada.nombre,
                     numero: parada.parada.numero,
                     lineasHTML: lineasHTML,
-                    lineas: parada.lineas.ordinarias,
+                    lineas: sortedLines,
                 },
                 geometry: {
                     type: "Point",
@@ -780,14 +815,18 @@ async function mapaParadasCercanas(paradas, ubicacionUsuarioX, ubicacionUsuarioY
 
                 // Generar el HTML para el listado de líneas
                 let lineasHTML = '<div id="lineas-correspondencia">';
-                feature.properties.lineas.forEach(linea => {
-                    let destino = lineasDestinos[linea] || '';
-                    lineasHTML += `
-                        <div>
-                            <span style="${routeIconColors(cachedRouteForCode(feature.properties.numero, linea))}" class="addLineButton linea linea-${linea}" data-stop-number="${feature.properties.numero}" data-line-number="${linea}">${linea}</span><span class="addLineButton destino linea-${linea}" data-stop-number="${feature.properties.numero}" data-line-number="${linea}">${destino}</span>
-                            <a href="#" class="mapIcon routeTo" data-dest-name="${feature.properties.nombre}" data-dest-y="${feature.geometry.coordinates[1]}" data-dest-x="${feature.geometry.coordinates[0]}">Cómo llegar a la parada</a>
-                        </div>
-                    `;
+                [...new Set(feature.properties.lineas)].forEach(linea => {
+                    const choices = popupRouteChoices(feature.properties.numero, linea);
+                    choices.forEach(choice => {
+                        const destino = choices.length > 1 ? routeDestinations(choice.route).join(' / ') : (lineasDestinos[linea] || '');
+                        const routeAttr = choice.routeId ? ` data-route-id="${escapeRouteHtml(choice.routeId)}"` : '';
+                        lineasHTML += `
+                            <div>
+                                ${popupRouteBadge(feature.properties.numero, linea, choice)}<span class="addLineButton destino${crearClaseLinea(linea)}" data-stop-number="${escapeRouteHtml(feature.properties.numero)}" data-line-number="${escapeRouteHtml(linea)}"${routeAttr}>${escapeRouteHtml(destino)}</span>
+                                <a href="#" class="mapIcon routeTo" data-dest-name="${feature.properties.nombre}" data-dest-y="${feature.geometry.coordinates[1]}" data-dest-x="${feature.geometry.coordinates[0]}">Cómo llegar a la parada</a>
+                            </div>
+                        `;
+                    });
                 });
                 lineasHTML += '<p>Haga clic en una línea para añadirla a su lista</p></div>';
 

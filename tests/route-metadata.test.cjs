@@ -73,3 +73,40 @@ test('full-stop destinations survive partial favorite refresh; malformed fields 
     assert.deepEqual(plain(context.routeDestinations({horarios: {}, destinos: 'invalid'})), []);
     assert.deepEqual(plain(context.routeDestinations({horarios: [null, {}, {destino:' GIRON '}], destinos: null})), ['GIRON']);
 });
+
+test('map popup uses exact selected GTFS colors and route IDs, never another matching code', () => {
+    const source=fs.readFileSync(__dirname+'/../js/mapa.js','utf8');
+    vm.runInContext(source.slice(source.indexOf('function crearClaseLinea('),source.indexOf('function crearIconoBus(')),context);
+    const m28={linea:'M28',lineaId:'EXT:buscyl:b331d68d-4aa6-4cca-8238-af699997c19a',colorLinea:'#847418',colorTexto:'#FFFFFF'};
+    context.rememberDiscoveryRoutes([{parada:{numero:'470036'},lineas:{detalle:[{linea:'M28',lineaId:m28.lineaId}]}}]);
+    let choices=context.popupRouteChoices('470036','M28',m28);
+    assert.equal(choices.length,1);
+    let html=context.popupRouteBadge('470036','M28',choices[0]);
+    assert.match(html,/background-color:#847418;color:#FFFFFF;/);
+    assert.match(html,/data-route-id="EXT:buscyl:b331d68d-4aa6-4cca-8238-af699997c19a"/);
+    context.rememberDiscoveryRoutes([{parada:{numero:'collision'},lineas:{detalle:[
+        {linea:'M13',lineaId:'A'},{linea:'M13',lineaId:'B'}
+    ]}}]);
+    context.rememberStopRoutes('elsewhere',[{linea:'M13',lineaId:'B',destino:'OTHER STOP',colorLinea:'#ABCDEF',colorTexto:'#000000'}]);
+    choices=context.popupRouteChoices('collision','M13',{linea:'M13',lineaId:'A',colorLinea:'#123456',colorTexto:'#FFFFFF'});
+    assert.deepEqual(plain(choices.map(c=>[c.routeId,c.route.colorLinea,c.route.destino])),[['A','#123456',null],['B','#ABCDEF',null]]);
+    assert.match(context.popupRouteBadge('collision','M13',choices[1]),/data-route-id="B"/);
+    const unknownCollision=context.popupRouteChoices('collision','M13')[0];
+    assert.equal(context.routeColors(unknownCollision.route),null);
+    assert.doesNotMatch(context.popupRouteBadge('collision','M13',unknownCollision),/linea-M13/);
+    context.rememberDiscoveryRoutes([{parada:{numero:'unknown'},lineas:{detalle:[{linea:'M13',lineaId:'C'}]}}]);
+    assert.equal(context.routeColors(context.popupRouteChoices('unknown','M13',{linea:'M13',lineaId:'A',colorLinea:'#123456'})[0].route),null);
+    const legacy=context.popupRouteBadge('urban','4',context.popupRouteChoices('urban','4')[0]);
+    assert.match(legacy,/style="" class="addLineButton linea linea-4"/);
+    assert.doesNotMatch(legacy,/data-route-id/);
+});
+
+test('nearby popup preserves existing sorted line order for both stages without mutating catalogue', () => {
+    const source=fs.readFileSync(__dirname+'/../js/mapa.js','utf8');
+    vm.runInContext(source.slice(source.indexOf('function prepararDatosParadas('),source.indexOf('// Variable para almacenar la capa de GeoJSON de bicicletas')),context);
+    const stop={parada:{numero:'sorting',nombre:'Example'},lineas:{ordinarias:['M28','4','1','M28']},ubicacion:{x:-4.7,y:41.6}};
+    const feature=context.prepararDatosParadas([stop]).features[0];
+    assert.deepEqual(plain(feature.properties.lineas),['1','4','M28']);
+    assert.deepEqual(stop.lineas.ordinarias,['M28','4','1','M28']);
+    assert.match(feature.properties.lineasHTML,/data-line-number="1".*data-line-number="4".*data-line-number="M28"/s);
+});
