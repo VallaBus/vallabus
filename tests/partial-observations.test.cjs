@@ -58,6 +58,7 @@ test('the card uses the original green realtime class, not additional UI or gues
  const block=api.slice(api.indexOf('function paintIndependentArrival('),api.indexOf('function queueObservedArrival('));
  assert.match(block,/card.classList.add\('realtime'\)/);
  assert.match(block,/delete lineCopy.dataset.tripId/);
+ assert.match(block,/clearCardVehicleSnapshot\(card\)/);
  assert.match(block,/delete lineCopy.dataset.vehicleId/);
  assert.match(block,/createInfoPanel\(\[\],card.dataset.stopNumber,card.dataset.lineNumber,null/);
  assert.doesNotMatch(block,/En directo|line-observation|linePositions/);

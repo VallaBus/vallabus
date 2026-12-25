@@ -1457,6 +1457,10 @@ function paintIndependentArrival(card) {
         // fallback. The replacement is the same existing card, not a new block.
         const panel = card.querySelector('.additional-info-panel');
         record.fallback = {nodes:[...card.childNodes],className:card.className,title:card.getAttribute('title')};
+        // Independent arrival does not own any vehicle observation. Cancel the
+        // old selected-trip snapshot/timer; restored scheduled DOM is checked
+        // again and cannot revive its previous occupancy.
+        clearCardVehicleSnapshot(card);
         const lineCopy = line.cloneNode(true), detailCopy = details.cloneNode(true), timeCopy = time.cloneNode(true);
         // Reuse existing route-name accessibility and official badge color even
         // if the fallback was only a no-schedule placeholder.
