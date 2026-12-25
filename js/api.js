@@ -201,6 +201,13 @@ async function resolveStopMetadata(stopId, signal = undefined) {
     try { return await task; }
     finally { stopMetadataPending.delete(stopId); }
 }
+// Only format the display surface; never alter saved IDs or cached raw names.
+function favoriteStopDisplayName(stopId, fallback) {
+    const known = busStops.find(stop => String(stop?.parada?.numero) === String(stopId));
+    if (known?.parada?.municipio && typeof stopDisplayName === 'function')
+        return stopDisplayName({...known, parada:{...known.parada,nombre:fallback}});
+    return fallback;
+}
 // Función para obtener el nombre de la parada del JSON
 async function getStopName(stopId) {
     const cacheKey = `stopName_${stopId}`;
@@ -1175,6 +1182,13 @@ function saveBusLines(busLines) {
 const refreshState = { generation: 0, active: null, controller: null, cards: new WeakMap(), receipts: new WeakMap(), expiry: new WeakMap() };
 const REFRESH_BUDGET = 12000;
 const CARD_BUDGET = 10000;
+// Future service-day probes must not consume the primary-arrival deadline.
+const FUTURE_BUDGET = 18000;
+function hasValidFutureSchedule(card, now = Date.now()) {
+    const receipt = refreshState.receipts.get(card);
+    return receipt?.realtime === false && Number.isFinite(receipt.arrival) &&
+        receipt.arrival > now && new Date(receipt.arrival).toDateString() !== new Date(now).toDateString();
+}
 function favoriteSnapshot() {
     const stored = JSON.parse(localStorage.getItem('busLines') || '[]');
     const seen = new Set();
@@ -1339,17 +1353,19 @@ async function runBusRefresh({lines, fixed}, generation, controller) {
             const data = event.detail;
             if (data?.parada) {
                 const p = data.parada;
-                updateStopName(stop, '<span class="stop-name">' + escapeRouteHtml(p.parada || id) + ' <span class="stopId">(' + escapeRouteHtml(id) + ')</span></span>', {x:p.longitud,y:p.latitud});
+                const displayName = favoriteStopDisplayName(id, p.parada || id);
+                updateStopName(stop, '<span class="stop-name">' + escapeRouteHtml(displayName) + ' <span class="stopId">(' + escapeRouteHtml(id) + ')</span></span>', {x:p.longitud,y:p.latitud});
                 sidebar.querySelectorAll('.sidebar-stop-link').forEach(link => {
-                    if (link.dataset.stopid === id) link.textContent = p.parada || id;
+                    if (link.dataset.stopid === id) link.textContent = displayName;
                 });
             }
         }, {once:true, signal});
         Promise.all([getStopName(id), getStopGeo(id)]).then(([name, geo]) => {
             if (!valid() || !stop?.isConnected || !name || !geo) return;
-            updateStopName(stop, '<span class="stop-name">' + escapeRouteHtml(name) + ' <span class="stopId">(' + escapeRouteHtml(id) + ')</span></span>', geo);
+            const displayName = favoriteStopDisplayName(id, name);
+            updateStopName(stop, '<span class="stop-name">' + escapeRouteHtml(displayName) + ' <span class="stopId">(' + escapeRouteHtml(id) + ')</span></span>', geo);
             sidebar.querySelectorAll('.sidebar-stop-link').forEach(link => {
-                if (link.dataset.stopid === id) link.textContent = name;
+                if (link.dataset.stopid === id) link.textContent = displayName;
             });
         }).catch(() => {});
     }
@@ -1365,7 +1381,7 @@ async function runBusRefresh({lines, fixed}, generation, controller) {
         }
     }
     let next = 0;
-    const deadline = setTimeout(() => controller.abort(), REFRESH_BUDGET);
+    let deadline = setTimeout(() => controller.abort(), REFRESH_BUDGET);
     try {
         await Promise.all(Array.from({length: Math.min(6, jobs.length)}, async () => {
             while (valid()) {
@@ -1385,14 +1401,20 @@ async function runBusRefresh({lines, fixed}, generation, controller) {
         // Search future service days only after every today's schedule has been attempted.
         let futureIndex = 0;
         const future = refreshState.active?.future || [];
+        // Today’s cards have finished. Give the sequential future lookup its own
+        // bounded continuation without extending today’s latency or aux budget.
+        clearTimeout(deadline);
+        if (valid() && future.length) deadline = setTimeout(() => controller.abort(), FUTURE_BUDGET);
         await Promise.all(Array.from({length: Math.min(4, future.length)}, async () => {
             while (valid()) {
                 const task = future[futureIndex++];
                 if (!task) return;
-                try { await withDeadline(task.run, signal, CARD_BUDGET); }
+                try { await withDeadline(task.run, signal, FUTURE_BUDGET); }
                 catch (_) {
-                    if (currentCard(task.card, generation, signal))
-                        renderBusDataUnavailable(task.card, task.line.lineNumber);
+                    if (currentCard(task.card, generation, signal)) {
+                        if (hasValidFutureSchedule(task.card)) markRefreshFailed(task.card);
+                        else renderBusDataUnavailable(task.card, task.line.lineNumber);
+                    }
                 }
             }
         }));
@@ -2038,7 +2060,7 @@ async function fetchBusTime(stopNumber, lineNumber, lineItem, allAlerts, routeId
         if (busesLinea) {
             // Filtrar y encontrar el bus más cercano para la línea específica
             busMasCercano = await elegirBusMasCercano(busesLinea, stopNumber, lineNumber, routeId, effectiveRouteId, signal, () => {
-                if (valid()) {
+                if (valid() && !hasValidFutureSchedule(lineItem)) {
                     renderBusDataUnavailable(lineItem, lineNumber, alertIcon, '');
                     const time = lineItem.querySelector('.tiempo');
                     if (time) time.className = 'tiempo loading';

@@ -172,3 +172,24 @@ test('status allows a slow response without an early fallback', async () => {
     assert.equal(calls,1);
     assert.equal(typeof timer,'function');
 });
+test('future card retains only a still-future programmed service on a different day', () => {
+    const {context:c}=setup(), card={};
+    const now=Date.parse('2026-12-25T21:54:00');
+    const arrival=Date.parse('2026-12-28T08:11:00');
+    c.record={card,arrival,realtime:false};
+    vm.runInContext('refreshState.receipts.set(record.card,record)',c);
+    assert.equal(c.hasValidFutureSchedule(card,now),true);
+    c.record.realtime=true;
+    assert.equal(c.hasValidFutureSchedule(card,now),false);
+    c.record.realtime=false;c.record.arrival=now+1000;
+    assert.equal(c.hasValidFutureSchedule(card,now),false);
+    c.record.arrival=now-1000;
+    assert.equal(c.hasValidFutureSchedule(card,now),false);
+});
+test('favorite stop heading uses exact loaded municipality and leaves other IDs/raw fallback alone', () => {
+    const c=vm.createContext({busStops:[{parada:{numero:'470081',nombre:'BOECILLO MARQ. GAMAZO Y CALVO',municipio:'Boecillo'}},{parada:{numero:'634',nombre:'C/ CIGÜEÑA',municipio:'Valladolid'}}], stopDisplayName:row=>row.parada.municipio==='Boecillo'?'MARQ. GAMAZO Y CALVO (Boecillo)':row.parada.nombre});
+    vm.runInContext(section('function favoriteStopDisplayName(', '// Función para obtener el nombre de la parada del JSON'),c);
+    assert.equal(c.favoriteStopDisplayName('470081','BOECILLO MARQ. GAMAZO Y CALVO'),'MARQ. GAMAZO Y CALVO (Boecillo)');
+    assert.equal(c.favoriteStopDisplayName('634','C/ CIGÜEÑA'),'C/ CIGÜEÑA');
+    assert.equal(c.favoriteStopDisplayName('another','Nombre antiguo'),'Nombre antiguo');
+});
