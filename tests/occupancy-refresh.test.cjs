@@ -71,3 +71,16 @@ test('card paints only matching trip, expiry clears icon/vehicle and obsolete ti
  c.setCardVehicleSnapshot(card,second);timers[0].f();assert.equal(line.dataset.vehicleId,'777');
  advance(90000);timers[1].f();assert.equal(occupancy.className,'ocupacion null');assert.equal(line.dataset.vehicleId,undefined);
 });
+test('position response selects exact known vehicle, rejects conflicting/ambiguous matches and known absence object',async()=>{
+ let data=[{tripId:'trip-a',vehicleId:'other',ocupacion:'FULL'},{tripId:'trip-a',vehicleId:'345',ocupacion:'MANY_SEATS_AVAILABLE'}];
+ const {c}=setup(async()=>({ok:true,json:async()=>data}));
+ const match=await c.fetchBusInfoResult('trip-a',undefined,'345');assert.equal(match.info.vehicleId,'345');assert.equal(match.info.ocupacion,'many');
+ assert.equal((await c.fetchBusInfoResult('trip-a')).status,'absent');
+ assert.equal((await c.fetchBusInfoResult('trip-a',undefined,'missing')).status,'absent');
+ data=[{tripId:'trip-a',vehicleId:'345',ocupacion:'FULL'},{tripId:'trip-a',vehicleId:'345',ocupacion:'MANY_SEATS_AVAILABLE'}];
+ assert.equal((await c.fetchBusInfoResult('trip-a',undefined,'345')).status,'absent');
+ data={error:'No hay datos disponibles en tiempo real para el viaje trip-a.'};
+ assert.equal((await c.fetchBusInfoResult('trip-a',undefined,'345')).status,'absent');
+ data={error:'No hay datos disponibles en tiempo real para el viaje trip-b.'};
+ assert.equal((await c.fetchBusInfoResult('trip-a',undefined,'345')).status,'error');
+});

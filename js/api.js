@@ -304,17 +304,32 @@ function busIdentity(value) {
     return id && !['null','undefined'].includes(id.toLowerCase()) ? id : null;
 }
 // Distinguish an authoritative empty response from an unavailable request.
-async function fetchBusInfoResult(tripId, signal = undefined) {
+async function fetchBusInfoResult(tripId, signal = undefined, expectedVehicleId = null) {
     try {
         const response = await fetchApi('/v2/busPosition/' + encodeURIComponent(tripId),true,signal);
         if (!response.ok) return {status:'error'};
         const data = await response.json();
-        if (!Array.isArray(data)) return {status:'error'};
+        if (!Array.isArray(data)) {
+            // Exact documented absence response from the existing endpoint.
+            if (data?.error === 'No hay datos disponibles en tiempo real para el viaje ' + tripId + '.')
+                return {status:'absent'};
+            return {status:'error'};
+        }
         if (!data.length) return {status:'absent'};
-        const info = data[0];
-        if (!info || typeof info !== 'object') return {status:'error'};
-        const ids = [info.tripId,info.trip_id].filter(id=>id!=null);
-        if (ids.some(id=>String(id)!==String(tripId))) return {status:'absent'};
+        const exact = data.filter(info=>info && typeof info==='object' &&
+            [info.tripId,info.trip_id].filter(id=>id!=null).every(id=>String(id)===String(tripId)));
+        const expected = busIdentity(expectedVehicleId);
+        const matches = expected ? exact.filter(info=>busIdentity(info.vehicleId)===expected) : exact;
+        if (!matches.length) return {status:'absent'};
+        if (matches.length>1) {
+            // Never select first arbitrarily when several vehicles or conflicting
+            // observations claim the same trip.
+            const ids = new Set(matches.map(info=>busIdentity(info.vehicleId)));
+            const plates = new Set(matches.map(info=>busIdentity(info.matricula)));
+            const statuses = new Set(matches.map(info=>normalizeBusOccupancy(info.ocupacion)));
+            if(ids.size!==1||ids.has(null)||plates.size!==1||statuses.size!==1) return {status:'absent'};
+        }
+        const info=matches[0];
         return {status:'ok',info:{...info,ocupacion:normalizeBusOccupancy(info.ocupacion)},received:Date.now()};
     } catch (error) {
         if (!signal?.aborted) console.error('Error al recuperar info del bus:',error);
@@ -2116,7 +2131,7 @@ async function fetchBusTime(stopNumber, lineNumber, lineItem, allAlerts, routeId
             // The primary exact realtime row already provides occupancy.
             // Avoid an unnecessary position request when its status is explicit.
             if (selectedTrip && !initialVehicle.explicit) {
-                const result=await fetchBusInfoResult(selectedTrip,auxSignal);
+                const result=await fetchBusInfoResult(selectedTrip,auxSignal,initialVehicle.record?.vehicleId);
                 if (!auxiliaryValid() || auxSignal.aborted ||
                     String(lineItem.querySelector('.linea')?.dataset.tripId)!==selectedTrip) return;
                 if (result.status==='absent') setCardVehicleSnapshot(lineItem,null);
