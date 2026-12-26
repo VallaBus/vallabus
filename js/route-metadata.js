@@ -165,16 +165,25 @@ function selectObservedArrival(payload, capability, now = Date.now()) {
         // Never extend a source receipt lifetime using the response's arrival time.
         // Optional destination must come with the explicit, server-validated
         // shape identity. Never infer it from the route-wide name or predictionId.
-        const hasDestination = typeof p.shapeId === 'string' && p.shapeId.trim() && p.shapeId === p.shapeId.trim()
-            && typeof p.destination === 'string' && p.destination.trim() && p.destination.length <= 256
+        const hasShape = typeof p.shapeId === 'string' && /^[a-zA-Z0-9:_-]{1,256}$/.test(p.shapeId);
+        const predictionType = p.predictionType ?? 'direct';
+        if (!['direct','propagated'].includes(predictionType)) continue;
+        if (predictionType === 'propagated' && (!hasShape || typeof p.sourceStopId !== 'string' ||
+            !/^[a-zA-Z0-9:_-]{1,256}$/.test(p.sourceStopId) || p.sourceStopId === p.stopId)) continue;
+        const hasDestination = hasShape && typeof p.destination === 'string' && p.destination.trim() && p.destination.length <= 256
             && !/[\u0000-\u001f\u007f]/.test(p.destination);
         const destination = hasDestination ? p.destination.trim() : null;
-        entries.push({arrival, expires: Math.min(expires, now + (90 - p.ageSeconds) * 1000, arrival), destination});
+        entries.push({arrival, received:observationTime(p.receivedAt), expires: Math.min(expires, now + (90 - p.ageSeconds) * 1000, arrival),
+            predictionId:p.predictionId, stopId:p.stopId, shapeId:hasShape ? p.shapeId : null, destination, predictionType,
+            sourceStopId:predictionType === 'propagated' ? p.sourceStopId : null});
     }
-    const first = entries.sort((a,b) => a.arrival - b.arrival || a.expires - b.expires)[0];
+    const eligible = entries.some(entry=>entry.predictionType==='direct') ? entries.filter(entry=>entry.predictionType==='direct') : entries;
+    const first = eligible.sort((a,b) => a.arrival - b.arrival || a.expires - b.expires)[0];
     if (!first) return null;
     // Simultaneous differently directed observations cannot claim one direction.
-    if (entries.some(entry => entry.arrival === first.arrival && entry.destination !== first.destination))
-        return {...first, destination:null};
+    const tied = eligible.filter(entry => entry.arrival === first.arrival);
+    const ambiguousStop = tied.some(entry => entry.stopId !== first.stopId);
+    if (ambiguousStop || tied.some(entry => entry.destination !== first.destination || entry.shapeId !== first.shapeId))
+        return {...first, shapeId:null, destination:null, ...(ambiguousStop ? {stopId:null,ambiguousStop:true} : {})};
     return first;
 }

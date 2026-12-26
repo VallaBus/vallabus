@@ -114,6 +114,7 @@ function demandHarness(fetchHandler=async()=>({json:async()=>payload([])})) {
   WeakMap, Map, Set, AbortController, document:{visibilityState:'visible',querySelector:()=>null,elementFromPoint:()=>({visible:true})}, window:{innerHeight:900,innerWidth:430}, Date,
   currentCard:(card,g,signal)=>card.isConnected && g===ctx.refreshState.generation && !signal?.aborted,
   setTimeout:()=>0,clearTimeout(){},
+  apiEndPoint:'', boundedFetch:async(url,signal,timeout,options)=>{calls.push({url,fallback:false,signal,options});return {ok:true,...await fetchHandler(url,false,signal)};},
   fetchApi:(url,fallback,signal)=>{calls.push({url,fallback,signal});return fetchHandler(url,fallback,signal);},
   refreshState:{generation:1,receipts:new WeakMap(),active:{controller:new AbortController(),auxiliary:[]}}
  });
@@ -195,4 +196,44 @@ test('a favorite behind a map or occluding dialog is not a visible demand',async
  await dialog.drain();assert.equal(dialog.calls.length,0);
  const visible=demandHarness();visible.queue(visible.card(),['EXT:feed:a']);
  await visible.drain();assert.equal(visible.calls.length,1);
+});
+
+test('map interest applies only to its exact visible route AND boarding favorite; no store',async()=>{
+ const h=demandHarness();
+ const a=h.card(),b=h.card(),c=h.card();
+ a.dataset={stopNumber:'470375'};b.dataset={stopNumber:'470376'};c.dataset={stopNumber:'470375'};
+ h.queue(a,['EXT:feed:a','EXT:feed:alias']);h.queue(b,['EXT:feed:b']);h.queue(c,['EXT:feed:c'],true,'EXT:feed:other');
+ h.ctx.document.querySelector=selector=>selector==='#mapContainer.show'?{}:null;
+ h.ctx.mapSession={routeOnly:true,observationStopId:'EXT:feed:a',routeId:'EXT:feed:route',stopId:'470375',controller:new AbortController()};
+ await h.drain();assert.equal(h.calls.length,1);assert.match(h.calls[0].url,/stopIds=EXT%3Afeed%3Aa$/);
+ assert.equal(h.calls[0].options.cache,'no-store');
+ const normal=demandHarness(),d=normal.card();d.dataset={stopNumber:'470375'};normal.queue(d,['EXT:feed:a']);
+ normal.ctx.document.querySelector=selector=>selector==='#mapContainer.show'?{}:null;normal.ctx.mapSession={routeOnly:false,routeId:'EXT:feed:route',stopId:'470375',controller:new AbortController()};await normal.drain();assert.equal(normal.calls.length,0);
+});
+test('same receipt cannot renew expiry, and conflicts fail closed',()=>{
+ const h=demandHarness(),prev={received:100,expires:190,arrival:300,predictionId:'p',stopId:'s',shapeId:'a',destination:'X'};
+ assert.equal(h.ctx.observationUpdate(prev,{...prev,expires:200}).expires,190);
+ assert.equal(h.ctx.observationUpdate(prev,{...prev,received:90,expires:190}),prev);
+ assert.equal(h.ctx.observationUpdate(prev,{...prev,shapeId:'b'}),null);
+ assert.equal(h.ctx.observationUpdate(prev,{...prev,received:101,expires:191}).expires,191);
+});
+test('propagated ETA requires explicit validated shape and different source stop; direct wins',()=>{
+ const propagated={...actual,shapeId:'shape-a',destination:'VALLADOLID',predictionType:'propagated',sourceStopId:'upstream'};
+ const p=c.selectObservedArrival(payload([propagated]),cap,now);assert.equal(p.predictionType,'propagated');assert.equal(p.sourceStopId,'upstream');
+ assert.equal(c.selectObservedArrival(payload([{...propagated,sourceStopId:'exact-stop'}]),cap,now),null);
+ assert.equal(c.selectObservedArrival(payload([{...propagated,shapeId:null}]),cap,now),null);
+ assert.equal(c.selectObservedArrival(payload([propagated,{...actual,arrivalTime:'2026-12-25T17:39:00Z'}]),cap,now).predictionType,'direct');
+ assert.equal(c.selectObservedArrival(payload([propagated]),cap,now+91000),null);
+});
+test('equal ETA for distinct opaque alias-group stops is pin-only, no arbitrary map demand',()=>{
+ const exact=c.validatedRouteObservations({lineaId:'M12-exact',observations:{predictions:true,demand:true,stopIds:['exact-stop','second']}});
+ const a={...actual,shapeId:'shape-a',destination:'VALLADOLID'};
+ const selected=c.selectObservedArrival(payload([a,{...a,stopId:'second',predictionId:'p2'}]),exact,now);
+ assert.equal(selected.stopId,null);assert.equal(selected.shapeId,null);assert.equal(selected.destination,null);assert.equal(selected.ambiguousStop,true);
+ const h=demandHarness(),card=h.card();card.dataset={stopNumber:'470375'};
+ assert.equal(h.ctx.sameObservationCapability({capability:exact,arrival:selected},exact),true);
+ assert.equal(h.ctx.sameObservationCapability({capability:exact,arrival:selected},{...exact,stopIds:['exact-stop']}),false);
+ h.ctx.document.querySelector=selector=>selector==='#mapContainer.show'?{}:null;
+ h.ctx.mapSession={routeOnly:true,observationStopId:selected.stopId,routeId:exact.routeId,stopId:'470375',controller:new AbortController()};
+ assert.equal(h.ctx.visiblePredictionFavorite(card,exact),false);
 });

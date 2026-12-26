@@ -160,7 +160,10 @@ function validBusMapPosition(position, tripId) {
 function startTripMapSession(busData, paradaData) {
     closeTripMapSession();
     const session = {
-        tripId: String(busData.tripId).trim(),
+        tripId: busData.routeOnly ? null : String(busData.tripId).trim(),
+        routeOnly:busData.routeOnly === true,
+        shapeId:busData.shapeId || null,
+        observationStopId:busData.observationStopId || null,
         routeId: String(busData.routeId || busData.route?.lineaId || busData.route?.routeId || busData.route?.route_id || busData.lineNumber).trim(),
         stopId: String(paradaData?.numero ?? busData.stopNumber ?? '').trim(),
         controller: new AbortController()
@@ -171,7 +174,7 @@ function startTripMapSession(busData, paradaData) {
     if (boarding) {
         actualizarParada({...paradaData, latitud: boarding.lat, longitud: boarding.lon}, busData.lineNumber, busData.route);
         myMap.setView([boarding.lat, boarding.lon], myMap.getZoom(), { animate: false });
-    }
+    } else if (session.routeOnly) myMap.setView([41.64817,-4.72974],15,{animate:false});
     return session;
 }
 
@@ -217,9 +220,43 @@ function clearBusPosition() {
     actualizarSinPosicion();
 }
 
+async function updateObservationRouteMap(busData, session) {
+    if (!isMapSession(session) || session.geometryLoading) return;
+    const label = document.getElementById('busMapLastUpdate');
+    if (label) label.textContent = 'Actualmente no hay datos de ubicación para esta línea';
+    // No selected trip/vehicle exists for an independent ETA. Old API or
+    // missing/ambiguous shape still opens the verified boarding pin only.
+    if (!session.shapeId || !session.observationStopId || !session.routeId) return;
+    session.geometryLoading = true;
+    try {
+        const ids = [session.routeId,session.shapeId,session.observationStopId];
+        const response = await fetchApi('/v2/geojson/route/' + ids.map(encodeURIComponent).join('/'),false,session.controller.signal);
+        if (!isMapSession(session) || !response.ok) return;
+        const data = await response.json();
+        if (!isMapSession(session) || data?.routeId !== ids[0] || data?.shapeId !== ids[1] ||
+            data?.stopId !== ids[2] || !Array.isArray(data?.shapes?.features) ||
+            !Array.isArray(data?.stops?.features)) return;
+        const exactStop = data.stops.features.find(feature => feature?.properties?.stop_id === session.observationStopId);
+        const point = validMapPoint({longitud:exactStop?.geometry?.coordinates?.[0],latitud:exactStop?.geometry?.coordinates?.[1]});
+        if (!point) return;
+        // A public alias can refer to a different physical boarding point.
+        // On success use the exact canonical stop from the validated shape.
+        actualizarParada({latitud:point.lat,longitud:point.lon,nombre:exactStop.properties.stop_name || session.stopId},
+            busData.lineNumber,busData.route);
+        myMap.setView([point.lat,point.lon],myMap.getZoom(),{animate:false});
+        const key = JSON.stringify(ids);
+        await Promise.all([
+            addRouteShapesToMap(key,busData.lineNumber,busData.route,session,data.shapes),
+            addStopsToMap(key,busData.lineNumber,session,busData.route,data.stops)
+        ]);
+    } catch (error) {
+        if (isMapSession(session)) console.warn('No se pudo cargar el recorrido');
+    }
+}
 async function updateBusMap(busData, paradaData, centerMap, session = mapSession) {
     if (!isMapSession(session) || session.refresh) return;
     ensureMapTiles();
+    if (session.routeOnly) { await updateObservationRouteMap(busData,session); return; }
     // Geometry does not depend on the availability of live positions.
     if (!session.shapesLoading && currentShapesTripId !== session.tripId) {
         session.shapesLoading = addRouteShapesToMap(session.tripId, busData.lineNumber, busData.route, session)
@@ -470,19 +507,19 @@ function drawDirectionIndicators(mapName, routeCoordinates, className, route = n
 let currentShapesLayer = null;
 let currentShapesTripId = null;
 // Route shapes de un trip_id al mapa
-async function addRouteShapesToMap(tripId, lineNumber, route = null, session) {
+async function addRouteShapesToMap(tripId, lineNumber, route = null, session, suppliedData = null) {
     try {
         // Si el tripId no ha cambiado, no hacemos nada
         if (tripId === currentShapesTripId) {
             return;
         }
 
-        const shapesResponse = await fetchApi('/v2/geojson/' + encodeURIComponent(tripId), true, session.controller.signal);
-        if (!isMapSession(session)) return;
-        if (!shapesResponse.ok) {
-            throw new Error('Failed to fetch route shapes');
+        let shapesData = suppliedData;
+        if (!shapesData) {
+            const shapesResponse = await fetchApi('/v2/geojson/' + encodeURIComponent(tripId), true, session.controller.signal);
+            if (!isMapSession(session) || !shapesResponse.ok) return;
+            shapesData = await shapesResponse.json();
         }
-        const shapesData = await shapesResponse.json();
         if (!isMapSession(session)) return;
         const geometry = shapesData?.features?.[0]?.geometry;
         if (!geometry || !['LineString', 'MultiLineString'].includes(geometry.type)
@@ -557,16 +594,16 @@ let currentStopsLayer = null;
 let currentTripId = null;
 
 // Función para añadir paradas de un trip_id al mapa
-async function addStopsToMap(tripId, lineNumber, session, selectedRoute = null) {
+async function addStopsToMap(tripId, lineNumber, session, selectedRoute = null, suppliedData = null) {
     try {
         // Only update stops if the tripId has changed
         if (tripId !== currentTripId) {
-            const stopsResponse = await fetchApi('/v2/geojson/paradas/' + encodeURIComponent(tripId), true, session.controller.signal);
-            if (!isMapSession(session)) return;
-            if (!stopsResponse.ok) {
-                throw new Error('Failed to fetch stops');
+            let stopsData = suppliedData;
+            if (!stopsData) {
+                const stopsResponse = await fetchApi('/v2/geojson/paradas/' + encodeURIComponent(tripId), true, session.controller.signal);
+                if (!isMapSession(session) || !stopsResponse.ok) return;
+                stopsData = await stopsResponse.json();
             }
-            const stopsData = await stopsResponse.json();
             if (!isMapSession(session) || !Array.isArray(stopsData?.features)) return;
 
             // Obtain the list of suppressed stops
@@ -575,7 +612,16 @@ async function addStopsToMap(tripId, lineNumber, session, selectedRoute = null) 
 
 
             // Obtain active lines for each stop
-            let busLines = await prepareBusLines(stopsData, session);
+            let busLines;
+            if (suppliedData) {
+                // Shape response itself confirms this route at its stops.
+                // Reuse cached catalogue correspondences, never N+1 fetch.
+                busLines = Object.fromEntries(stopsData.features.map(feature => {
+                    const code = String(feature.properties.stop_code || feature.properties.stop_id);
+                    const known = busStops.find(stop => String(stop?.parada?.numero) === code);
+                    return [code, [...new Set([lineNumber,...(known?.lineas?.ordinarias || [])])]];
+                }));
+            } else busLines = await prepareBusLines(stopsData, session);
             if (!isMapSession(session)) return;
 
             // Remove the existing stops layer if it exists

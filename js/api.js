@@ -1267,12 +1267,12 @@ async function runBusRefresh({lines, fixed}, generation, controller) {
     });
     document.querySelectorAll('.stop-block').forEach(el => {
         if (!stops[el.id]) {
-            el.querySelectorAll('.line-info').forEach(card => { clearNextPanelLiveness(card); removeExistingEventListeners(card); });
+            el.querySelectorAll('.line-info').forEach(card => { clearObservedArrival(card); clearNextPanelLiveness(card); removeExistingEventListeners(card); });
             el.remove();
         } else {
             const wanted = new Set(stops[el.id].map(favoriteElementId));
             el.querySelectorAll('.line-info').forEach(card => {
-                if (!wanted.has(card.id)) { clearNextPanelLiveness(card); removeExistingEventListeners(card); card.remove(); }
+                if (!wanted.has(card.id)) { clearObservedArrival(card); clearNextPanelLiveness(card); removeExistingEventListeners(card); card.remove(); }
             });
         }
     });
@@ -1308,7 +1308,7 @@ async function runBusRefresh({lines, fixed}, generation, controller) {
             const atIndex = stop.querySelectorAll(':scope > .line-info')[index];
             if (atIndex !== card) stop.insertBefore(card, atIndex || stop.querySelector('.remove-stop, .mostrar-horarios') || null);
             refreshState.cards.set(card, generation);
-            clearObservedArrival(card);
+            carryObservedArrival(card,generation);
             markArrivalFreshness(card);
             const receipt = refreshState.receipts.get(card);
             if (receipt?.realtime) {
@@ -1442,6 +1442,38 @@ async function runBusRefresh({lines, fixed}, generation, controller) {
     }
 }
 const observedCards = new WeakMap();
+function carryObservedArrival(card,generation) {
+    const record = observedCards.get(card);
+    if (!record) return;
+    if (record.arrival.expires <= Date.now() || record.favoriteId !== card.id) {
+        clearObservedArrival(card); return;
+    }
+    record.generation = generation;
+}
+function sameObservationCapability(record,capability) {
+    if (!record || !capability?.predictions || record.capability?.routeId !== capability.routeId) return false;
+    if (record.arrival.ambiguousStop === true)
+        return record.capability.stopIds.length === capability.stopIds.length &&
+            record.capability.stopIds.every(id=>capability.stopIds.includes(id));
+    return capability.stopIds.includes(record.arrival.stopId);
+}
+function observationUpdate(previous,arrival) {
+    if (!previous) return arrival;
+    if (previous.predictionType === 'direct' && arrival.predictionType === 'propagated') return previous;
+    if (previous.predictionType === 'propagated' && arrival.predictionType === 'direct') return arrival;
+    if (arrival.received < previous.received) return previous;
+    if (arrival.received === previous.received) {
+        if (arrival.predictionId === previous.predictionId && arrival.stopId === previous.stopId) {
+            if (arrival.arrival !== previous.arrival || arrival.shapeId !== previous.shapeId ||
+                arrival.destination !== previous.destination || arrival.sourceStopId !== previous.sourceStopId ||
+                arrival.predictionType !== previous.predictionType) return null;
+            return {...previous,expires:Math.min(previous.expires,arrival.expires)};
+        }
+        // A different observation on the same receipt is not a newer update.
+        return previous;
+    }
+    return arrival;
+}
 function hasDisplayedObservation(card) {
     const record = observedCards.get(card);
     return !!(record?.surface && card.querySelector('.hora-tiempo') === record.surface);
@@ -1524,10 +1556,13 @@ function paintIndependentArrival(card) {
             .then(neutral => {
                 if (observedCards.get(card) !== record || !hasObservationSurface(card,record) ||
                     card.querySelector('.additional-info-panel')) return;
-                if (panel?.classList.contains('open')) neutral.classList.add('open');
+                if (panel?.classList.contains('open') || record.pendingPanelOpen) neutral.classList.add('open');
                 card.appendChild(neutral);
             }).catch(()=>{});
     }
+    card.classList.toggle('propagated',record.arrival.predictionType === 'propagated');
+    const liveDestination = card.querySelector('.destino');
+    if (liveDestination) { const d = record.arrival.destination || ''; liveDestination.textContent = d.length > 28 ? d.substring(0,25)+'...' : d; }
     const minutes = Math.max(0, Math.floor((record.arrival.arrival - now) / 60000));
     const time = record.surface.querySelector('.tiempo');
     time.className = 'tiempo hoy';
@@ -1538,11 +1573,16 @@ function paintIndependentArrival(card) {
 }
 // Demand is an opt-in signal only from a foreground favorite actually in view.
 // No new observer or polling: scrolling joins the next normal refresh cadence.
-function visiblePredictionFavorite(card) {
+function visiblePredictionFavorite(card,capability) {
     if (!card?.isConnected || document.visibilityState !== 'visible') return false;
     // The map and schedule/dialog overlays leave the list in the DOM. A
     // rectangle behind an occluding surface is not an actual consultation.
-    if (document.querySelector('#mapContainer.show')) return false;
+    if (document.querySelector('#mapContainer.show')) {
+        const session = typeof mapSession !== 'undefined' ? mapSession : null;
+        return !!(session?.routeOnly && !session.controller.signal.aborted &&
+            capability?.routeId === session.routeId && capability.stopIds.includes(session.observationStopId) &&
+            String(card.dataset?.stopNumber) === session.stopId);
+    }
     const rect = card.getBoundingClientRect?.();
     if (!rect || rect.width <= 0 || rect.height <= 0) return false;
     const left = Math.max(0,rect.left), right = Math.min(window.innerWidth,rect.right);
@@ -1560,8 +1600,10 @@ function visiblePredictionStopIds(owner, routeId, generation) {
         document.visibilityState !== 'visible') return new Set();
     const ids = new Set();
     for (const [card,capability] of group) {
-        if (currentCard(card,generation,owner.controller.signal) && visiblePredictionFavorite(card))
-            for (const id of capability.stopIds) ids.add(id);
+        if (currentCard(card,generation,owner.controller.signal) && visiblePredictionFavorite(card,capability)) {
+            const activeMap = document.querySelector('#mapContainer.show') ? mapSession : null;
+            for (const id of activeMap ? [activeMap.observationStopId] : capability.stopIds) ids.add(id);
+        }
     }
     return ids;
 }
@@ -1580,8 +1622,9 @@ async function requestDemandPredictions(owner,routeId,generation) {
             const ids = batch.filter(id=>visible.has(id));
             if (!ids.length) continue;
             try {
-                const response = await fetchApi('/v2/linePredictions/' + encodeURIComponent(routeId) +
-                    '?stopIds=' + encodeURIComponent(ids.join(',')),false,owner.controller.signal);
+                const response = await boundedFetch(apiEndPoint + '/v2/linePredictions/' + encodeURIComponent(routeId) +
+                    '?stopIds=' + encodeURIComponent(ids.join(',')),owner.controller.signal,4500,{cache:'no-store'});
+                if (!response.ok) continue;
                 const body = await response.json();
                 if (body?.version === 1 && Array.isArray(body.predictions) && body.state !== 'unavailable')
                     results.push(...body.predictions.filter(p=>ids.includes(p?.stopId)));
@@ -1590,9 +1633,11 @@ async function requestDemandPredictions(owner,routeId,generation) {
     }));
     return {version:1,predictions:results};
 }
-function queueObservedArrival(card, route, generation) {
+function queueObservedArrival(card, route, generation, boarding = null) {
     const capability = validatedRouteObservations(route);
     const owner = refreshState.active;
+    const prior = observedCards.get(card);
+    if (prior && !sameObservationCapability(prior,capability)) clearObservedArrival(card);
     if (!capability?.predictions || !owner || !currentCard(card,generation,owner.controller.signal)) return;
     owner.observationPromises ||= new Map();
     if (capability.demand) {
@@ -1604,7 +1649,7 @@ function queueObservedArrival(card, route, generation) {
     }
     owner.auxiliary.push(async auxSignal => {
         if (!currentCard(card,generation,owner.controller.signal) || auxSignal.aborted) return;
-        if (capability.demand && !visiblePredictionFavorite(card)) return;
+        if (capability.demand && !visiblePredictionFavorite(card,capability)) return;
         const promises = capability.demand ? owner.demandObservationPromises : owner.observationPromises;
         let pending = promises.get(capability.routeId);
         if (!pending) {
@@ -1616,17 +1661,32 @@ function queueObservedArrival(card, route, generation) {
         }
         const payload = await pending;
         if (!currentCard(card,generation,owner.controller.signal) || auxSignal.aborted ||
-            (capability.demand && !visiblePredictionFavorite(card))) return;
-        const arrival = selectObservedArrival(payload,capability);
+            (capability.demand && !visiblePredictionFavorite(card,capability))) return;
+        const activeMap = document.querySelector('#mapContainer.show') && typeof mapSession !== 'undefined' ? mapSession : null;
+        const effectiveCapability = capability.demand && activeMap
+            ? {...capability,stopIds:[activeMap.observationStopId]} : capability;
+        const arrival = selectObservedArrival(payload,effectiveCapability);
         if (!arrival || document.visibilityState === 'hidden' || refreshState.receipts.get(card)?.realtime) return;
-        const record = {generation,arrival,route,timer:null,fallback:null,surface:null};
-        observedCards.set(card,record);
+        let record = observedCards.get(card);
+        if (record && sameObservationCapability(record,capability)) {
+            const updated = observationUpdate(record.arrival,arrival);
+            if (!updated) {clearObservedArrival(card);return;}
+            clearTimeout(record.timer);
+            record.arrival = updated;
+            record.generation = generation;
+            record.route = route;
+            record.boarding = boarding || record.boarding;
+        } else {
+            if (record) clearObservedArrival(card);
+            record = {generation,arrival,route,capability,boarding,favoriteId:card.id,timer:null,fallback:null,surface:null};
+            observedCards.set(card,record);
+        }
         paintIndependentArrival(card);
         record.timer = setTimeout(() => {
             if (observedCards.get(card) !== record) return;
             clearObservedArrival(card);
             if (card.isConnected) markArrivalFreshness(card);
-        },Math.max(0,arrival.expires-Date.now()));
+        },Math.max(0,record.arrival.expires-Date.now()));
     });
 }
 const cardListeners = new WeakMap();
@@ -1803,7 +1863,15 @@ function expireNextPanelRows(card, now = Date.now()) {
 }
 function markArrivalFreshness(card) {
     expireNextPanelRows(card);
-    if (observedCards.has(card) && paintIndependentArrival(card)) return;
+    if (observedCards.has(card)) {
+        // Resume can invalidate request generations without invalidating the
+        // still-fresh source observation on this same saved favorite.
+        const current = observedCards.get(card);
+        if (current.generation !== refreshState.generation && current.favoriteId === card.id &&
+            document.visibilityState === 'visible' && card.isConnected)
+            carryObservedArrival(card,refreshState.generation);
+        if (paintIndependentArrival(card)) return;
+    }
     const receipt = refreshState.receipts.get(card);
     if (!receipt) return;
     const now = Date.now();
@@ -2126,6 +2194,7 @@ async function fetchBusTime(stopNumber, lineNumber, lineItem, allAlerts, routeId
         rememberStopRoutes(stopNumber, scheduledData.lineas);
         const selectedRows = selectRouteRows(scheduledData, lineNumber, routeId);
         if (!selectedRows.length) {
+            clearObservedArrival(lineItem);
             const ids = new Set((scheduledData.lineas || []).filter(r => String(r.linea) === String(lineNumber) || routeCodeOf(r) === String(lineNumber)).map(routeIdOf).filter(Boolean));
             const message = !routeId && ids.size > 1
                 ? 'Sin datos inequívocos. Añade la ruta concreta desde el selector.'
@@ -2138,7 +2207,7 @@ async function fetchBusTime(stopNumber, lineNumber, lineItem, allAlerts, routeId
             return;
         }
         const effectiveRouteId = routeId || routeIdOf(selectedRows[0]);
-        if (!futurePass) queueObservedArrival(lineItem,selectedRows[0],generation);
+        if (!futurePass) queueObservedArrival(lineItem,selectedRows[0],generation,scheduledData.parada?.[0]);
         const combinedData = combineBusData({lineas: selectedRows}, lineNumber, effectiveRouteId);
         let busesLinea = combinedData[lineNumber];
 
@@ -2374,7 +2443,7 @@ async function fetchBusTime(stopNumber, lineNumber, lineItem, allAlerts, routeId
                 }
                 lineItem.dispatchEvent(new CustomEvent('stopmetadata', {detail: {parada: scheduledData.parada?.[0]}}));
                 // Comprobamos si hay que mandar notificaciones
-                if (!hasDisplayedObservation(lineItem)) checkAndSendBusArrivalNotification(tiempoRestante, lineNumber, stopNumber, scheduledData.parada?.[0]?.parada || stopNumber);
+                if (!observedCards.has(lineItem)) checkAndSendBusArrivalNotification(tiempoRestante, lineNumber, stopNumber, scheduledData.parada?.[0]?.parada || stopNumber);
 
             } else {
                 // Si no hay bus más cercano
@@ -2437,6 +2506,13 @@ async function fetchBusTime(stopNumber, lineNumber, lineItem, allAlerts, routeId
 
         lineItem.classList.remove('skeleton', 'skeleton-text');
         const initialBuses = knownNextBuses(busMasCercano, busesLinea, lineNumber, 2, effectiveRouteId, received);
+        // Keep the live observation surface painted before yielding to the
+        // asynchronous panel creation. The new schedule remains its fallback.
+        const retainedObservation = observedCards.get(lineItem);
+        if (retainedObservation) {
+            retainedObservation.pendingPanelOpen = panelWasOpen;
+            paintIndependentArrival(lineItem);
+        }
         const initialPanel = await createInfoPanel(initialBuses, stopNumber, lineNumber, busMasCercano, routeId);
         if (!valid()) return;
         if (panelWasOpen) {
@@ -2544,8 +2620,9 @@ function removeExistingEventListeners(lineItem) {
  */
 function openTripMap(busData, paradaData, options = {}) {
     const mapBox = document.querySelector('#mapContainer');
-    const tripId = busData?.tripId != null ? String(busData.tripId).trim() : '';
-    if (!mapBox || !tripId || tripId === 'undefined' || tripId === 'null' || !busData?.lineNumber) {
+    const routeOnly = options.routeOnly === true;
+    const tripId = routeOnly ? null : busIdentity(busData?.tripId);
+    if (!mapBox || (!routeOnly && !tripId) || !busData?.lineNumber) {
         return false;
     }
 
@@ -2553,6 +2630,7 @@ function openTripMap(busData, paradaData, options = {}) {
     const mapContext = {
         ...busData,
         tripId,
+        routeOnly,
         stopNumber: busData.stopNumber ?? paradaData?.numero ?? '',
         stopName: paradaData?.nombre || busData.stopName || '',
         stopLatitud: paradaData?.latitud ?? busData.stopLatitud ?? null,
@@ -2564,7 +2642,7 @@ function openTripMap(busData, paradaData, options = {}) {
 
     // Mostrar el mapa y compartir el contexto con el MVP de seguimiento.
     mapBox.classList.add('show');
-    if (typeof window.rideTracking?.setMapContext === 'function') {
+    if (!routeOnly && typeof window.rideTracking?.setMapContext === 'function') {
         window.rideTracking.setMapContext(mapContext);
     }
     const session = startTripMapSession(mapContext, paradaData);
@@ -2574,7 +2652,7 @@ function openTripMap(busData, paradaData, options = {}) {
         const dialogState = {
             dialogType: 'showTripMap'
         };
-        history.pushState(dialogState, `Mostrar mapa`, `#/mapa/${encodeURIComponent(tripId)}`);
+        history.pushState(dialogState, `Mostrar mapa`, routeOnly ? '#/mapa/recorrido' : `#/mapa/${encodeURIComponent(tripId)}`);
         trackCurrentUrl();
     }
 
@@ -2584,7 +2662,7 @@ function openTripMap(busData, paradaData, options = {}) {
         window.globalState.intervalMap = null;
     }
 
-    window.globalState.intervalMap = setInterval(() => updateBusMap(mapContext, paradaData, false, session), 5000);
+    if (!routeOnly) window.globalState.intervalMap = setInterval(() => updateBusMap(mapContext, paradaData, false, session), 5000);
 
     // Clonamos el botón para eliminar listeners anteriores y evitar acumulación.
     const oldCloseButton = mapBox.querySelector('.map-close');
@@ -2612,6 +2690,22 @@ function openTripMap(busData, paradaData, options = {}) {
 }
 
 window.openTripMap = openTripMap;
+function openObservedRouteMap(card) {
+    const record = observedCards.get(card);
+    if (!record || record.arrival.expires <= Date.now()) return false;
+    const boarding = record.boarding;
+    const stopNumber = String(card.dataset.stopNumber);
+    const cachedStop = busStops.find(stop => String(stop?.parada?.numero) === stopNumber);
+    return openTripMap({
+        routeId:record.capability.routeId, route:record.route, lineNumber:card.dataset.lineNumber,
+        shapeId:record.arrival.shapeId, observationStopId:record.arrival.stopId, stopNumber
+    }, {
+        numero:stopNumber, nombre:boarding?.parada || cachedStop?.parada?.nombre || stopNumber,
+        latitud:boarding?.latitud ?? cachedStop?.ubicacion?.y,
+        longitud:boarding?.longitud ?? cachedStop?.ubicacion?.x
+    }, {routeOnly:true});
+}
+
 
 function addEventListeners(lineItem, scheduledData, lineNumber, stopNumber, route = null) {
     removeExistingEventListeners(lineItem);
@@ -2640,7 +2734,11 @@ function addEventListeners(lineItem, scheduledData, lineNumber, stopNumber, rout
 
     // Add lineItem listener para mostrar el mapa al hacer clic
     const lineItemListener = function (event) {
-        if (hasDisplayedObservation(lineItem)) { event.stopPropagation(); return; }
+        if (hasDisplayedObservation(lineItem)) {
+            event.stopPropagation();
+            if (openObservedRouteMap(lineItem)) return;
+            clearObservedArrival(lineItem);
+        }
         // Obtenemos el tripId del elemento hermano llamado .linea
         const brotherElement = this.firstElementChild;
         const tripId = brotherElement.getAttribute('data-trip-id');
