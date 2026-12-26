@@ -1179,7 +1179,7 @@ function saveBusLines(busLines) {
  * @throws {Error} Si no se puede recuperar las paradas o líneas desde Localstorage.
  */
 // A refresh owns its cancellation signal and the exact favorite snapshot.
-const refreshState = { generation: 0, active: null, controller: null, cards: new WeakMap(), receipts: new WeakMap(), expiry: new WeakMap() };
+const refreshState = { generation: 0, active: null, demandOwner: null, controller: null, cards: new WeakMap(), receipts: new WeakMap(), expiry: new WeakMap() };
 const REFRESH_BUDGET = 12000;
 const CARD_BUDGET = 10000;
 // Future service-day probes must not consume the primary-arrival deadline.
@@ -1207,6 +1207,7 @@ function favoriteSnapshot() {
 function cancelBusRefresh() {
     refreshState.controller?.abort();
     refreshState.active = null;
+    refreshState.demandOwner = null;
     refreshState.generation++;
 }
 function currentCard(card, generation, signal) {
@@ -1247,6 +1248,7 @@ function updateBusList(isInitialLoad = false) {
     refreshState.controller = controller;
     const active = {key: snapshot.key, controller, promise: null, auxiliary: [], future: []};
     refreshState.active = active;
+    refreshState.demandOwner = active;
     active.promise = runBusRefresh(snapshot, generation, controller)
         .finally(() => { if (refreshState.active === active) refreshState.active = null; });
     return active.promise;
@@ -1603,7 +1605,12 @@ function visiblePredictionFavorite(card,capability) {
     if (right <= left || bottom <= top) return false;
     const y = (top+bottom)/2;
     return [.25,.5,.75].some(fraction => {
-        const hit = document.elementFromPoint(left + (right-left)*fraction,y);
+        const x = left + (right-left)*fraction;
+        // During the half-second exit transition the closed map still covers
+        // the page visually. A closing map is not an active consultation.
+        const departingMap = document.querySelector('#mapContainer:not(.show):not(.ride-tracking-active)');
+        const stack = departingMap && document.elementsFromPoint?.(x,y);
+        const hit = stack ? stack.find(node=>!departingMap.contains(node)) : document.elementFromPoint(x,y);
         return hit && card.contains(hit);
     });
 }
@@ -1621,13 +1628,11 @@ function visiblePredictionStopIds(owner, routeId, generation) {
     }
     return ids;
 }
-async function requestDemandPredictions(owner,routeId,generation) {
-    const first = visiblePredictionStopIds(owner,routeId,generation);
+async function requestDemandPredictions(owner,routeId,generation,requested = null) {
+    const first = requested || visiblePredictionStopIds(owner,routeId,generation);
     const batches = predictionDemandStopBatches([...first]);
-    const results = [];
+    const results = [], pendingStopIds = new Set(), sentStopIds = new Set();
     let index = 0;
-    // One request when possible; rare larger unions are split into bounded
-    // chunks, with no silent loss and at most two requests in flight per route.
     await Promise.all(Array.from({length:Math.min(2,batches.length)},async()=>{
         for (;;) {
             const batch = batches[index++];
@@ -1636,16 +1641,123 @@ async function requestDemandPredictions(owner,routeId,generation) {
             const ids = batch.filter(id=>visible.has(id));
             if (!ids.length) continue;
             try {
+                ids.forEach(id=>sentStopIds.add(id));
                 const response = await boundedFetch(apiEndPoint + '/v2/linePredictions/' + encodeURIComponent(routeId) +
                     '?stopIds=' + encodeURIComponent(ids.join(',')),owner.controller.signal,4500,{cache:'no-store'});
                 if (!response.ok) continue;
                 const body = await response.json();
-                if (body?.version === 1 && Array.isArray(body.predictions) && body.state !== 'unavailable')
+                if (body?.version === 1 && Array.isArray(body.predictions) && body.state !== 'unavailable') {
                     results.push(...body.predictions.filter(p=>ids.includes(p?.stopId)));
-            } catch (_) { /* Scheduled fallback remains; no retry or alternate host. */ }
+                    if (body.state === 'pending') for (const id of ids) {
+                        const found = selectObservedArrival(body,{predictions:true,routeId,stopIds:[id]});
+                        if (found?.predictionType !== 'direct') pendingStopIds.add(id);
+                    }
+                }
+            } catch (_) { /* Scheduled fallback remains; no retries on transport error. */ }
         }
     }));
-    return {version:1,predictions:results};
+    return {version:1,predictions:results,pendingStopIds,sentStopIds};
+}
+const PREDICTION_PENDING_RECHECK_MS = 5500;
+function demandRouteState(owner,routeId) {
+    owner.demandObservationStates ||= new Map();
+    if (!owner.demandObservationStates.has(routeId)) owner.demandObservationStates.set(routeId, {
+        requested:new Set(), pending:new Set(), inFlight:null, timer:null, started:false,
+        retryUsed:false,retryQueued:false,mapQueued:null
+    });
+    return owner.demandObservationStates.get(routeId);
+}
+function startVisibleDemand(owner,routeId,generation,{retry=false,map=null}={}) {
+    const signal = owner.controller.signal;
+    if (signal.aborted || generation !== refreshState.generation || document.visibilityState !== 'visible') return;
+    const state = demandRouteState(owner,routeId);
+    if (map && (typeof mapSession === 'undefined' || mapSession !== map || map.controller.signal.aborted ||
+        !document.querySelector('#mapContainer.show'))) return;
+    if (state.inFlight) {
+        if (retry && !state.retryUsed) state.retryQueued = true;
+        if (map) state.mapQueued = map;
+        return state.inFlight;
+    }
+    if ((retry && state.retryUsed) || (!retry && !map && state.started)) return;
+    const visible = visiblePredictionStopIds(owner,routeId,generation);
+    const requested = new Set([...visible].filter(id=>retry ? state.pending.has(id) : !state.requested.has(id)));
+    if (!requested.size) return;
+    if (retry) state.retryUsed = true;
+    else state.started = true;
+    requested.forEach(id=>state.requested.add(id));
+    state.inFlight = requestDemandPredictions(owner,routeId,generation,requested).then(payload => {
+        // An ID withheld because the view changed before its batch was sent is
+        // still eligible if that exact stop becomes an explicitly opened map.
+        requested.forEach(id=>{if (!payload.sentStopIds.has(id)) state.requested.delete(id);});
+        if (signal.aborted || generation !== refreshState.generation) return;
+        const group = owner.demandObservationCards?.get(routeId);
+        for (const [card,capability] of group || []) {
+            const meta = owner.demandObservationMeta?.get(card);
+            try { if (meta) applyObservedPayload(owner,card,meta.route,capability,generation,meta.boarding,payload); }
+            catch (_) { /* One removed/malformed card must not block other stops. */ }
+        }
+        if (retry || state.retryUsed || !payload.pendingStopIds.size) return;
+        payload.pendingStopIds.forEach(id=>state.pending.add(id));
+        if (state.timer !== null || state.retryQueued) return;
+        const cancel = () => {clearTimeout(state.timer);state.timer=null;};
+        state.timer = setTimeout(()=>{
+            state.timer=null;signal.removeEventListener('abort',cancel);
+            void startVisibleDemand(owner,routeId,generation,{retry:true});
+        },PREDICTION_PENDING_RECHECK_MS);
+        signal.addEventListener('abort',cancel,{once:true});
+    }).catch(()=>{}).finally(()=>{
+        state.inFlight=null;
+        const queuedMap=state.mapQueued;state.mapQueued=null;
+        const queuedRetry=state.retryQueued;state.retryQueued=false;
+        if (queuedMap) void startVisibleDemand(owner,routeId,generation,{map:queuedMap});
+        if (queuedRetry) void startVisibleDemand(owner,routeId,generation,{retry:true});
+    });
+    return state.inFlight;
+}
+function startOpenedMapDemand(session) {
+    const owner=refreshState.demandOwner;
+    if (!owner || !session || !(session.independentInterest || session.routeOnly)) return;
+    // Only the exact saved favorite's capability in this already existing
+    // refresh generation, never a generic line-code or standalone trip map.
+    if (!owner.demandObservationCards?.has(session.routeId)) return;
+    void startVisibleDemand(owner,session.routeId,refreshState.generation,{map:session});
+}
+function applyObservedPayload(owner,card,route,capability,generation,boarding,payload) {
+    if (!currentCard(card,generation,owner.controller.signal) ||
+        (capability.demand && !visiblePredictionFavorite(card,capability))) return;
+    const activeMap = document.querySelector('#mapContainer.show') && typeof mapSession !== 'undefined' ? mapSession : null;
+    const effectiveCapability = capability.demand && activeMap
+        ? {...capability,stopIds:[activeMapPredictionStop(card,capability,activeMap)].filter(Boolean)} : capability;
+    const arrival = selectObservedArrival(payload,effectiveCapability);
+    if (!arrival || document.visibilityState === 'hidden' || refreshState.receipts.get(card)?.realtime) return;
+    let record = observedCards.get(card);
+    if (record && sameObservationCapability(record,capability)) {
+        const updated = observationUpdate(record.arrival,arrival);
+        if (!updated) {clearObservedArrival(card);return;}
+        clearTimeout(record.timer);
+        record.arrival = updated;
+        record.generation = generation;
+        record.route = route;
+        record.boarding = boarding || record.boarding;
+    } else {
+        if (record) clearObservedArrival(card);
+        record = {generation,arrival,route,capability,boarding,favoriteId:card.id,timer:null,fallback:null,surface:null};
+        observedCards.set(card,record);
+    }
+    paintIndependentArrival(card);
+    if (activeMap && !activeMap.routeOnly && activeMap.independentInterest &&
+        activeMapPredictionStop(card,capability,activeMap) === record.arrival.stopId &&
+        activeMap === mapSession && document.querySelector('#mapContainer.show') &&
+        hasDisplayedObservation(card)) {
+        // The ETA is not identified with the formerly selected schedule
+        // trip. Switch the same map to static route mode, not a new trip.
+        openObservedRouteMap(card,{replaceHistory:true});
+    }
+    record.timer = setTimeout(() => {
+        if (observedCards.get(card) !== record) return;
+        clearObservedArrival(card);
+        if (card.isConnected) markArrivalFreshness(card);
+    },Math.max(0,record.arrival.expires-Date.now()));
 }
 function queueObservedArrival(card, route, generation, boarding = null) {
     const capability = validatedRouteObservations(route);
@@ -1657,60 +1769,30 @@ function queueObservedArrival(card, route, generation, boarding = null) {
     if (capability.demand) {
         if (!capability.stopIds.every(validPredictionDemandStopId)) return;
         owner.demandObservationCards ||= new Map();
-        owner.demandObservationPromises ||= new Map();
+        owner.demandObservationMeta ||= new Map();
         if (!owner.demandObservationCards.has(capability.routeId)) owner.demandObservationCards.set(capability.routeId,new Map());
         owner.demandObservationCards.get(capability.routeId).set(card,capability);
+        owner.demandObservationMeta.set(card,{route,boarding});
+        owner.auxiliary.push(async auxSignal=>{
+            if (!currentCard(card,generation,owner.controller.signal) || auxSignal.aborted) return;
+            await startVisibleDemand(owner,capability.routeId,generation);
+        });
+        return;
     }
-    owner.auxiliary.push(async auxSignal => {
+    owner.auxiliary.push(async auxSignal=>{
         if (!currentCard(card,generation,owner.controller.signal) || auxSignal.aborted) return;
-        if (capability.demand && !visiblePredictionFavorite(card,capability)) return;
-        const promises = capability.demand ? owner.demandObservationPromises : owner.observationPromises;
-        let pending = promises.get(capability.routeId);
+        let pending=owner.observationPromises.get(capability.routeId);
         if (!pending) {
-            pending = capability.demand
-                ? requestDemandPredictions(owner,capability.routeId,generation)
-                : fetchApi('/v2/linePredictions/' + encodeURIComponent(capability.routeId),false,owner.controller.signal)
-                    .then(response => response.json()).catch(()=>null);
-            promises.set(capability.routeId,pending);
+            pending=fetchApi('/v2/linePredictions/' + encodeURIComponent(capability.routeId),false,owner.controller.signal)
+                .then(response => response.json()).catch(()=>null);
+            owner.observationPromises.set(capability.routeId,pending);
         }
-        const payload = await pending;
-        if (!currentCard(card,generation,owner.controller.signal) || auxSignal.aborted ||
-            (capability.demand && !visiblePredictionFavorite(card,capability))) return;
-        const activeMap = document.querySelector('#mapContainer.show') && typeof mapSession !== 'undefined' ? mapSession : null;
-        const effectiveCapability = capability.demand && activeMap
-            ? {...capability,stopIds:[activeMapPredictionStop(card,capability,activeMap)].filter(Boolean)} : capability;
-        const arrival = selectObservedArrival(payload,effectiveCapability);
-        if (!arrival || document.visibilityState === 'hidden' || refreshState.receipts.get(card)?.realtime) return;
-        let record = observedCards.get(card);
-        if (record && sameObservationCapability(record,capability)) {
-            const updated = observationUpdate(record.arrival,arrival);
-            if (!updated) {clearObservedArrival(card);return;}
-            clearTimeout(record.timer);
-            record.arrival = updated;
-            record.generation = generation;
-            record.route = route;
-            record.boarding = boarding || record.boarding;
-        } else {
-            if (record) clearObservedArrival(card);
-            record = {generation,arrival,route,capability,boarding,favoriteId:card.id,timer:null,fallback:null,surface:null};
-            observedCards.set(card,record);
-        }
-        paintIndependentArrival(card);
-        if (activeMap && !activeMap.routeOnly && activeMap.independentInterest &&
-            activeMapPredictionStop(card,capability,activeMap) === record.arrival.stopId &&
-            activeMap === mapSession && document.querySelector('#mapContainer.show') &&
-            hasDisplayedObservation(card)) {
-            // The ETA is not identified with the formerly selected schedule
-            // trip. Switch the same map to static route mode, not a new trip.
-            openObservedRouteMap(card,{replaceHistory:true});
-        }
-        record.timer = setTimeout(() => {
-            if (observedCards.get(card) !== record) return;
-            clearObservedArrival(card);
-            if (card.isConnected) markArrivalFreshness(card);
-        },Math.max(0,record.arrival.expires-Date.now()));
+        const payload=await pending;
+        if (!currentCard(card,generation,owner.controller.signal) || auxSignal.aborted) return;
+        applyObservedPayload(owner,card,route,capability,generation,boarding,payload);
     });
 }
+
 const cardListeners = new WeakMap();
 function markRefreshFailed(card) {
     card.classList.remove('refresh-pending');
@@ -2671,6 +2753,7 @@ function openTripMap(busData, paradaData, options = {}) {
     }
     const session = startTripMapSession(mapContext, paradaData);
     updateBusMap(mapContext, paradaData, true, session);
+    startOpenedMapDemand(session);
 
     if (options.replaceHistory === true) {
         history.replaceState({dialogType:'showTripMap'}, 'Mostrar mapa', '#/mapa/recorrido');

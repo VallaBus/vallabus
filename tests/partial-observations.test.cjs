@@ -109,11 +109,11 @@ test('demand capability is strict optional; exact opaque IDs batch in sorted gro
 });
 function demandHarness(fetchHandler=async()=>({json:async()=>payload([])})) {
  const api=fs.readFileSync(__dirname+'/../js/api.js','utf8');
- const calls=[];
+ const calls=[],timers=new Map();let timerId=0;
  const ctx=vm.createContext({
   WeakMap, Map, Set, AbortController, document:{visibilityState:'visible',querySelector:()=>null,elementFromPoint:()=>({visible:true})}, window:{innerHeight:900,innerWidth:430}, Date,
   currentCard:(card,g,signal)=>card.isConnected && g===ctx.refreshState.generation && !signal?.aborted,
-  setTimeout:()=>0,clearTimeout(){},
+  setTimeout:(fn,delay)=>{timers.set(++timerId,{fn,delay});return timerId;},clearTimeout:id=>timers.delete(id),
   apiEndPoint:'', boundedFetch:async(url,signal,timeout,options)=>{calls.push({url,fallback:false,signal,options});return {ok:true,...await fetchHandler(url,false,signal)};},
   fetchApi:(url,fallback,signal)=>{calls.push({url,fallback,signal});return fetchHandler(url,fallback,signal);},
   refreshState:{generation:1,receipts:new WeakMap(),active:{controller:new AbortController(),auxiliary:[]}}
@@ -124,7 +124,8 @@ function demandHarness(fetchHandler=async()=>({json:async()=>payload([])})) {
  const metadata=(ids,demand=true,id='EXT:feed:route')=>({lineaId:id,linea:'M13',observations:{predictions:true,positions:false,stopIds:ids,demand}});
  const drain=()=>Promise.all(ctx.refreshState.active.auxiliary.map(task=>task(new AbortController().signal)));
  const queue=(card,ids,demand=true,id)=>ctx.queueObservedArrival(card,metadata(ids,demand,id),1);
- return {ctx,calls,card,metadata,drain,queue};
+ const fire=async()=>{const t=[...timers].find(([,v])=>v.delay===5500);if(!t)return false;timers.delete(t[0]);t[1].fn();await Promise.resolve();await Promise.resolve();const state=ctx.refreshState.active.demandObservationStates?.get('EXT:feed:route');if(state?.inFlight)await state.inFlight;return true;};
+ return {ctx,calls,timers,card,metadata,drain,queue,fire};
 }
 test('visible favorites share one exact-route demand with union of opaque IDs; hidden/offscreen excluded',async()=>{
  const h=demandHarness();
@@ -166,7 +167,7 @@ test('legacy optional capability uses cached-only endpoint; public-code collisio
  const api=fs.readFileSync(__dirname+'/../js/api.js','utf8');
  assert.match(api,/if \(!futurePass\) queueObservedArrival\(/);
 });
-test('pending, unavailable and HTTP error do not create an observation or poll again',async()=>{
+test('pending initially falls back, unavailable/transport error never schedule a recheck',async()=>{
  for(const handler of [
   async()=>({json:async()=>({version:1,state:'pending',predictions:[]})}),
   async()=>({json:async()=>({version:1,state:'unavailable',predictions:[actual]})}),
@@ -268,4 +269,42 @@ test('retained observations demote on the exact original receipt without renewin
  assert.equal(h.ctx.observationUpdate(prior,{...next,shapeId:'bad'}),null);
  assert.equal(c.selectObservedArrival(payload([retained,{...retained,predictionType:'direct',arrivalTime:'2026-12-25T17:39:00Z'}]),cap,now).predictionType,'direct');
  assert.equal(c.selectObservedArrival(payload([retained]),cap,now+91000),null);
+});
+
+
+test('pending recheck coalesces two visible stops once, never repeats or polls on hidden/old generation',async()=>{
+ const pending=async()=>({json:async()=>({version:1,state:'pending',predictions:[]})});
+ const h=demandHarness(pending);h.queue(h.card(),['EXT:feed:a']);h.queue(h.card(300),['EXT:feed:b']);await h.drain();
+ assert.equal(h.calls.length,1);assert.equal(h.timers.size,1);assert.equal(await h.fire(),true);
+ assert.equal(h.calls.length,2);assert.equal(h.calls[0].url,h.calls[1].url);assert.equal(await h.fire(),false);
+ for(const cancel of [h=>h.ctx.document.visibilityState='hidden',h=>h.ctx.refreshState.generation++,h=>h.ctx.refreshState.active.controller.abort()]){
+  const h=demandHarness(pending);h.queue(h.card(),['EXT:feed:a']);await h.drain();cancel(h);await h.fire();assert.equal(h.calls.length,1);
+ }
+ for(const handler of [async()=>({json:async()=>({version:1,state:'unavailable',predictions:[]})}),async()=>{throw Error('503')}]){
+  const h=demandHarness(handler);h.queue(h.card(),['EXT:feed:a']);await h.drain();assert.equal(h.timers.size,0);
+ }
+});
+test('pending partial retains direct subset, retries only missing currently visible stop',async()=>{
+ let count=0;
+ const h=demandHarness(async()=>({json:async()=>({version:1,state:'pending',predictions:++count===1?[{...actual,routeId:'EXT:feed:route',stopId:'EXT:feed:a',receivedAt:new Date().toISOString(),arrivalTime:new Date(Date.now()+180000).toISOString(),ageSeconds:0}]:[]})}));
+ h.ctx.applyObservedPayload=()=>{};h.queue(h.card(),['EXT:feed:a']);h.queue(h.card(300),['EXT:feed:b']);await h.drain();
+ assert.equal(await h.fire(),true);assert.equal(h.calls.length,2);assert.match(h.calls[1].url,/stopIds=EXT%3Afeed%3Ab$/);
+});
+test('opening exact scheduled map immediately requests only previously unqueried stop and never duplicates',async()=>{
+ const h=demandHarness(),a=h.card(),b=h.card(1000);a.id='a';a.dataset={stopNumber:'470183'};b.id='b';b.dataset={stopNumber:'470166'};
+ h.queue(a,['EXT:feed:a']);h.queue(b,['EXT:feed:b']);await h.drain();assert.equal(h.calls.length,1);
+ h.ctx.refreshState.demandOwner=h.ctx.refreshState.active;
+ h.ctx.document.querySelector=selector=>selector==='#mapContainer.show'?{}:null;
+ h.ctx.mapSession={routeOnly:false,routeId:'EXT:feed:route',stopId:'470166',controller:new AbortController(),independentInterest:{favoriteId:'b',routeId:'EXT:feed:route',stopId:'EXT:feed:b'}};
+ h.ctx.startOpenedMapDemand(h.ctx.mapSession);await h.ctx.refreshState.active.demandObservationStates.get('EXT:feed:route').inFlight;
+ assert.equal(h.calls.length,2);assert.match(h.calls[1].url,/stopIds=EXT%3Afeed%3Ab$/);
+ h.ctx.startOpenedMapDemand(h.ctx.mapSession);assert.equal(h.calls.length,2);
+});
+test('departing nonactive map cannot occlude home demands; other overlays still can',async()=>{
+ const h=demandHarness(),card=h.card(),mapHit={visible:false,map:true},visible={visible:true};h.queue(card,['EXT:feed:a']);
+ h.ctx.document.querySelector=selector=>selector==='#mapContainer:not(.show):not(.ride-tracking-active)'?{contains:x=>x.map===true}:null;
+ h.ctx.document.elementFromPoint=()=>mapHit;h.ctx.document.elementsFromPoint=()=>[mapHit,visible];
+ await h.drain();assert.equal(h.calls.length,1);
+ const other=demandHarness(),c=other.card();other.queue(c,['EXT:feed:b']);other.ctx.document.querySelector=h.ctx.document.querySelector;
+ other.ctx.document.elementsFromPoint=()=>[mapHit,{visible:false},visible];await other.drain();assert.equal(other.calls.length,0);
 });
