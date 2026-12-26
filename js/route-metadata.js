@@ -127,7 +127,8 @@ function validatedRouteObservations(route) {
     const stopIds = Array.isArray(cap.stopIds) ? [...new Set(cap.stopIds.filter(id => typeof id === 'string' && id.trim() && id === id.trim()))] : [];
     const predictions = cap.predictions === true && stopIds.length > 0;
     const positions = cap.positions === true;
-    return predictions || positions ? {routeId, predictions, positions, stopIds, demand:cap.demand === true} : null;
+    return predictions || positions ? {routeId, predictions, positions, stopIds, demand:cap.demand === true,
+        ...(positions && cap.shapePositions === true ? {shapePositions:true} : {})} : null;
 }
 
 // A comma-delimited query can only carry exact opaque IDs without separators.

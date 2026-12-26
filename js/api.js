@@ -1269,12 +1269,12 @@ async function runBusRefresh({lines, fixed}, generation, controller) {
     });
     document.querySelectorAll('.stop-block').forEach(el => {
         if (!stops[el.id]) {
-            el.querySelectorAll('.line-info').forEach(card => { clearObservedArrival(card); clearNextPanelLiveness(card); removeExistingEventListeners(card); });
+            el.querySelectorAll('.line-info').forEach(card => { if (typeof revalidateRoutePositionsForFavorite === 'function') revalidateRoutePositionsForFavorite(card,null,null); clearObservedArrival(card); clearNextPanelLiveness(card); removeExistingEventListeners(card); });
             el.remove();
         } else {
             const wanted = new Set(stops[el.id].map(favoriteElementId));
             el.querySelectorAll('.line-info').forEach(card => {
-                if (!wanted.has(card.id)) { clearObservedArrival(card); clearNextPanelLiveness(card); removeExistingEventListeners(card); card.remove(); }
+                if (!wanted.has(card.id)) { if (typeof revalidateRoutePositionsForFavorite === 'function') revalidateRoutePositionsForFavorite(card,null,null); clearObservedArrival(card); clearNextPanelLiveness(card); removeExistingEventListeners(card); card.remove(); }
             });
         }
     });
@@ -1761,6 +1761,7 @@ function applyObservedPayload(owner,card,route,capability,generation,boarding,pa
 }
 function queueObservedArrival(card, route, generation, boarding = null) {
     const capability = validatedRouteObservations(route);
+    if (typeof revalidateRoutePositionsForFavorite === 'function') revalidateRoutePositionsForFavorite(card,route,capability);
     const owner = refreshState.active;
     const prior = observedCards.get(card);
     if (prior && !sameObservationCapability(prior,capability)) clearObservedArrival(card);
@@ -2298,6 +2299,7 @@ async function fetchBusTime(stopNumber, lineNumber, lineItem, allAlerts, routeId
         rememberStopRoutes(stopNumber, scheduledData.lineas);
         const selectedRows = selectRouteRows(scheduledData, lineNumber, routeId);
         if (!selectedRows.length) {
+            if (typeof revalidateRoutePositionsForFavorite === 'function') revalidateRoutePositionsForFavorite(lineItem,null,null);
             clearObservedArrival(lineItem);
             const ids = new Set((scheduledData.lineas || []).filter(r => String(r.linea) === String(lineNumber) || routeCodeOf(r) === String(lineNumber)).map(routeIdOf).filter(Boolean));
             const message = !routeId && ids.size > 1
@@ -2807,7 +2809,7 @@ function openObservedRouteMap(card,options = {}) {
     const cachedStop = busStops.find(stop => String(stop?.parada?.numero) === stopNumber);
     return openTripMap({
         routeId:record.capability.routeId, route:record.route, lineNumber:card.dataset.lineNumber,
-        shapeId:record.arrival.shapeId, observationStopId:record.arrival.stopId, stopNumber
+        shapeId:record.arrival.shapeId, observationStopId:record.arrival.stopId, stopNumber,favoriteId:card.id
     }, {
         numero:stopNumber, nombre:boarding?.parada || cachedStop?.parada?.nombre || stopNumber,
         latitud:boarding?.latitud ?? cachedStop?.ubicacion?.y,

@@ -129,6 +129,7 @@ function clearTripMap() {
 
 function closeTripMapSession() {
     if (!mapSession) return;
+    if (mapSession.routeOnly && typeof clearRouteVehiclePositions === 'function') clearRouteVehiclePositions(mapSession);
     mapSession.controller.abort();
     mapSession = null;
     if (window.globalState?.intervalMap) {
@@ -162,6 +163,7 @@ function startTripMapSession(busData, paradaData) {
     const session = {
         tripId: busData.routeOnly ? null : String(busData.tripId).trim(),
         routeOnly:busData.routeOnly === true,
+        favoriteId:busData.favoriteId || null,
         independentInterest:busData.independentInterest || null,
         shapeId:busData.shapeId || null,
         observationStopId:busData.observationStopId || null,
@@ -170,6 +172,8 @@ function startTripMapSession(busData, paradaData) {
         controller: new AbortController()
     };
     mapSession = session;
+    if (session.routeOnly && typeof initializeRouteVehiclePositions === 'function')
+        initializeRouteVehiclePositions(session,busData.route,busData.lineNumber);
     myMap.invalidateSize();
     const boarding = validMapPoint(paradaData);
     if (boarding) {
@@ -250,6 +254,10 @@ async function updateObservationRouteMap(busData, session) {
             addRouteShapesToMap(key,busData.lineNumber,busData.route,session,data.shapes),
             addStopsToMap(key,busData.lineNumber,session,busData.route,data.stops)
         ]);
+        if (isMapSession(session) && currentShapesLayer?.getLayers().length && currentStopsLayer?.getLayers().length) {
+            session.routeGeometryReady = true;
+            if (typeof refreshRouteVehiclePositions === 'function') void refreshRouteVehiclePositions(session);
+        }
     } catch (error) {
         if (isMapSession(session)) console.warn('No se pudo cargar el recorrido');
     }
