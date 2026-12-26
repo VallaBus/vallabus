@@ -97,7 +97,7 @@ test('repeated listener binding yields one map action after another card is remo
         const el=new EventTarget();
         el.querySelector=()=>null;
         el.firstElementChild={getAttribute:k=>k==='data-trip-id'?'123':null};
-        el.classList={add() {},remove() {}};
+        el.classList={add() {},remove() {},contains() {return false;}};
         return el;
     }
     const a=card(), b=card();

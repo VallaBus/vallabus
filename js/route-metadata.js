@@ -167,7 +167,7 @@ function selectObservedArrival(payload, capability, now = Date.now()) {
         // shape identity. Never infer it from the route-wide name or predictionId.
         const hasShape = typeof p.shapeId === 'string' && /^[a-zA-Z0-9:_-]{1,256}$/.test(p.shapeId);
         const predictionType = p.predictionType ?? 'direct';
-        if (!['direct','propagated'].includes(predictionType)) continue;
+        if (!['direct','retained','propagated'].includes(predictionType)) continue;
         if (predictionType === 'propagated' && (!hasShape || typeof p.sourceStopId !== 'string' ||
             !/^[a-zA-Z0-9:_-]{1,256}$/.test(p.sourceStopId) || p.sourceStopId === p.stopId)) continue;
         const hasDestination = hasShape && typeof p.destination === 'string' && p.destination.trim() && p.destination.length <= 256
@@ -177,7 +177,8 @@ function selectObservedArrival(payload, capability, now = Date.now()) {
             predictionId:p.predictionId, stopId:p.stopId, shapeId:hasShape ? p.shapeId : null, destination, predictionType,
             sourceStopId:predictionType === 'propagated' ? p.sourceStopId : null});
     }
-    const eligible = entries.some(entry=>entry.predictionType==='direct') ? entries.filter(entry=>entry.predictionType==='direct') : entries;
+    const priority = ['direct','retained','propagated'].find(type => entries.some(entry=>entry.predictionType===type));
+    const eligible = entries.filter(entry=>entry.predictionType===priority);
     const first = eligible.sort((a,b) => a.arrival - b.arrival || a.expires - b.expires)[0];
     if (!first) return null;
     // Simultaneous differently directed observations cannot claim one direction.

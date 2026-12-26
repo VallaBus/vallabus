@@ -237,3 +237,35 @@ test('equal ETA for distinct opaque alias-group stops is pin-only, no arbitrary 
  h.ctx.mapSession={routeOnly:true,observationStopId:selected.stopId,routeId:exact.routeId,stopId:'470375',controller:new AbortController()};
  assert.equal(h.ctx.visiblePredictionFavorite(card,exact),false);
 });
+test('scheduled favorite map only queries its exact unique stop, never linked, followed, ambiguous or another favorite',async()=>{
+ const h=demandHarness(),a=h.card(),b=h.card();
+ a.id='fav-a';a.dataset={stopNumber:'470415'};b.id='fav-b';b.dataset={stopNumber:'470416'};
+ h.queue(a,['EXT:feed:a']);h.queue(b,['EXT:feed:b']);
+ h.ctx.document.querySelector=selector=>selector==='#mapContainer.show'?{}:null;
+ h.ctx.mapSession={routeOnly:false,routeId:'EXT:feed:route',stopId:'470415',controller:new AbortController(),
+  independentInterest:{favoriteId:'fav-a',routeId:'EXT:feed:route',stopId:'EXT:feed:a'}};
+ const cap=h.ctx.validatedRouteObservations(h.metadata(['EXT:feed:a']));
+ assert.equal(h.ctx.activeMapPredictionStop(a,cap,h.ctx.mapSession),'EXT:feed:a');
+ assert.equal(h.ctx.activeMapPredictionStop(b,cap,h.ctx.mapSession),null);
+ assert.equal(h.ctx.activeMapPredictionStop(a,{...cap,stopIds:['EXT:feed:a','EXT:feed:b']},h.ctx.mapSession),null);
+ h.ctx.refreshState.receipts.set(a,{realtime:true});
+ assert.equal(h.ctx.activeMapPredictionStop(a,cap,h.ctx.mapSession),null);
+ h.ctx.refreshState.receipts.delete(a);h.ctx.window.rideTracking={getState:()=>({active:true})};
+ assert.equal(h.ctx.activeMapPredictionStop(a,cap,h.ctx.mapSession),null);
+ h.ctx.window.rideTracking={getState:()=>({active:false})};await h.drain();
+ assert.equal(h.calls.length,1);assert.match(h.calls[0].url,/stopIds=EXT%3Afeed%3Aa$/);
+});
+
+test('retained observations demote on the exact original receipt without renewing and never defeat direct payload',()=>{
+ const retained={...actual,shapeId:'shape-a',destination:'VALLADOLID',predictionType:'retained'};
+ const prior=c.selectObservedArrival(payload([{...retained,predictionType:'direct'}]),cap,now);
+ const next=c.selectObservedArrival(payload([retained]),cap,now);
+ assert.equal(next.predictionType,'retained');assert.equal(next.sourceStopId,null);
+ const h=demandHarness(),demoted=h.ctx.observationUpdate(prior,{...next,expires:next.expires+50000});
+ assert.equal(demoted.predictionType,'retained');assert.equal(demoted.received,prior.received);assert.equal(demoted.expires,prior.expires);
+ assert.equal(h.ctx.observationUpdate(prior,{...next,received:prior.received-1}),prior);
+ assert.equal(h.ctx.observationUpdate(demoted,{...prior,received:prior.received+1}).predictionType,'direct');
+ assert.equal(h.ctx.observationUpdate(prior,{...next,shapeId:'bad'}),null);
+ assert.equal(c.selectObservedArrival(payload([retained,{...retained,predictionType:'direct',arrivalTime:'2026-12-25T17:39:00Z'}]),cap,now).predictionType,'direct');
+ assert.equal(c.selectObservedArrival(payload([retained]),cap,now+91000),null);
+});

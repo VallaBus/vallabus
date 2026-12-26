@@ -1459,15 +1459,16 @@ function sameObservationCapability(record,capability) {
 }
 function observationUpdate(previous,arrival) {
     if (!previous) return arrival;
-    if (previous.predictionType === 'direct' && arrival.predictionType === 'propagated') return previous;
-    if (previous.predictionType === 'propagated' && arrival.predictionType === 'direct') return arrival;
+    if (previous.predictionType !== 'propagated' && arrival.predictionType === 'propagated') return previous;
+    if (previous.predictionType === 'propagated' && arrival.predictionType !== 'propagated') return arrival;
     if (arrival.received < previous.received) return previous;
     if (arrival.received === previous.received) {
         if (arrival.predictionId === previous.predictionId && arrival.stopId === previous.stopId) {
             if (arrival.arrival !== previous.arrival || arrival.shapeId !== previous.shapeId ||
                 arrival.destination !== previous.destination || arrival.sourceStopId !== previous.sourceStopId ||
-                arrival.predictionType !== previous.predictionType) return null;
-            return {...previous,expires:Math.min(previous.expires,arrival.expires)};
+                (arrival.predictionType !== previous.predictionType &&
+                 ![arrival.predictionType,previous.predictionType].every(type=>type==='direct' || type==='retained'))) return null;
+            return {...previous,predictionType:arrival.predictionType,expires:Math.min(previous.expires,arrival.expires)};
         }
         // A different observation on the same receipt is not a newer update.
         return previous;
@@ -1560,7 +1561,7 @@ function paintIndependentArrival(card) {
                 card.appendChild(neutral);
             }).catch(()=>{});
     }
-    card.classList.toggle('propagated',record.arrival.predictionType === 'propagated');
+    card.classList.toggle('propagated',['propagated','retained'].includes(record.arrival.predictionType));
     const liveDestination = card.querySelector('.destino');
     if (liveDestination) { const d = record.arrival.destination || ''; liveDestination.textContent = d.length > 28 ? d.substring(0,25)+'...' : d; }
     const minutes = Math.max(0, Math.floor((record.arrival.arrival - now) / 60000));
@@ -1573,15 +1574,27 @@ function paintIndependentArrival(card) {
 }
 // Demand is an opt-in signal only from a foreground favorite actually in view.
 // No new observer or polling: scrolling joins the next normal refresh cadence.
+function activeMapPredictionStop(card,capability,session) {
+    if (!session || session.controller.signal.aborted || capability?.routeId !== session.routeId ||
+        String(card.dataset?.stopNumber) !== session.stopId) return null;
+    if (session.routeOnly)
+        return capability.stopIds.includes(session.observationStopId) ? session.observationStopId : null;
+    const interest = session.independentInterest;
+    // Only the saved, scheduled favorite that opened this map (not a
+    // selected timetable trip or a linked/actively tracked service).
+    if (!interest || interest.favoriteId !== card.id || interest.routeId !== capability.routeId ||
+        capability.stopIds.length !== 1 || capability.stopIds[0] !== interest.stopId ||
+        refreshState.receipts.get(card)?.realtime || window.rideTracking?.getState?.()?.active)
+        return null;
+    return interest.stopId;
+}
 function visiblePredictionFavorite(card,capability) {
     if (!card?.isConnected || document.visibilityState !== 'visible') return false;
     // The map and schedule/dialog overlays leave the list in the DOM. A
     // rectangle behind an occluding surface is not an actual consultation.
     if (document.querySelector('#mapContainer.show')) {
         const session = typeof mapSession !== 'undefined' ? mapSession : null;
-        return !!(session?.routeOnly && !session.controller.signal.aborted &&
-            capability?.routeId === session.routeId && capability.stopIds.includes(session.observationStopId) &&
-            String(card.dataset?.stopNumber) === session.stopId);
+        return !!activeMapPredictionStop(card,capability,session);
     }
     const rect = card.getBoundingClientRect?.();
     if (!rect || rect.width <= 0 || rect.height <= 0) return false;
@@ -1602,7 +1615,8 @@ function visiblePredictionStopIds(owner, routeId, generation) {
     for (const [card,capability] of group) {
         if (currentCard(card,generation,owner.controller.signal) && visiblePredictionFavorite(card,capability)) {
             const activeMap = document.querySelector('#mapContainer.show') ? mapSession : null;
-            for (const id of activeMap ? [activeMap.observationStopId] : capability.stopIds) ids.add(id);
+            const idsForCard = activeMap ? [activeMapPredictionStop(card,capability,activeMap)].filter(Boolean) : capability.stopIds;
+            for (const id of idsForCard) ids.add(id);
         }
     }
     return ids;
@@ -1664,7 +1678,7 @@ function queueObservedArrival(card, route, generation, boarding = null) {
             (capability.demand && !visiblePredictionFavorite(card,capability))) return;
         const activeMap = document.querySelector('#mapContainer.show') && typeof mapSession !== 'undefined' ? mapSession : null;
         const effectiveCapability = capability.demand && activeMap
-            ? {...capability,stopIds:[activeMap.observationStopId]} : capability;
+            ? {...capability,stopIds:[activeMapPredictionStop(card,capability,activeMap)].filter(Boolean)} : capability;
         const arrival = selectObservedArrival(payload,effectiveCapability);
         if (!arrival || document.visibilityState === 'hidden' || refreshState.receipts.get(card)?.realtime) return;
         let record = observedCards.get(card);
@@ -1682,6 +1696,14 @@ function queueObservedArrival(card, route, generation, boarding = null) {
             observedCards.set(card,record);
         }
         paintIndependentArrival(card);
+        if (activeMap && !activeMap.routeOnly && activeMap.independentInterest &&
+            activeMapPredictionStop(card,capability,activeMap) === record.arrival.stopId &&
+            activeMap === mapSession && document.querySelector('#mapContainer.show') &&
+            hasDisplayedObservation(card)) {
+            // The ETA is not identified with the formerly selected schedule
+            // trip. Switch the same map to static route mode, not a new trip.
+            openObservedRouteMap(card,{replaceHistory:true});
+        }
         record.timer = setTimeout(() => {
             if (observedCards.get(card) !== record) return;
             clearObservedArrival(card);
@@ -2631,6 +2653,7 @@ function openTripMap(busData, paradaData, options = {}) {
         ...busData,
         tripId,
         routeOnly,
+        independentInterest:routeOnly ? null : options.independentInterest || null,
         stopNumber: busData.stopNumber ?? paradaData?.numero ?? '',
         stopName: paradaData?.nombre || busData.stopName || '',
         stopLatitud: paradaData?.latitud ?? busData.stopLatitud ?? null,
@@ -2642,13 +2665,16 @@ function openTripMap(busData, paradaData, options = {}) {
 
     // Mostrar el mapa y compartir el contexto con el MVP de seguimiento.
     mapBox.classList.add('show');
+    if (routeOnly) window.rideTracking?.clearMapContext?.();
     if (!routeOnly && typeof window.rideTracking?.setMapContext === 'function') {
         window.rideTracking.setMapContext(mapContext);
     }
     const session = startTripMapSession(mapContext, paradaData);
     updateBusMap(mapContext, paradaData, true, session);
 
-    if (options.pushHistory !== false) {
+    if (options.replaceHistory === true) {
+        history.replaceState({dialogType:'showTripMap'}, 'Mostrar mapa', '#/mapa/recorrido');
+    } else if (options.pushHistory !== false) {
         const dialogState = {
             dialogType: 'showTripMap'
         };
@@ -2690,7 +2716,7 @@ function openTripMap(busData, paradaData, options = {}) {
 }
 
 window.openTripMap = openTripMap;
-function openObservedRouteMap(card) {
+function openObservedRouteMap(card,options = {}) {
     const record = observedCards.get(card);
     if (!record || record.arrival.expires <= Date.now()) return false;
     const boarding = record.boarding;
@@ -2703,7 +2729,7 @@ function openObservedRouteMap(card) {
         numero:stopNumber, nombre:boarding?.parada || cachedStop?.parada?.nombre || stopNumber,
         latitud:boarding?.latitud ?? cachedStop?.ubicacion?.y,
         longitud:boarding?.longitud ?? cachedStop?.ubicacion?.x
-    }, {routeOnly:true});
+    }, {...options,routeOnly:true});
 }
 
 
@@ -2780,7 +2806,13 @@ function addEventListeners(lineItem, scheduledData, lineNumber, stopNumber, rout
                     || ''
             };
 
-            openTripMap(busData, paradaData);
+            const scheduledCard = lineItem.classList.contains('programado') && !refreshState.receipts.get(lineItem)?.realtime;
+            const capability = scheduledCard ? validatedRouteObservations(lineData) : null;
+            const independentInterest = scheduledCard && capability?.demand && capability.predictions &&
+                capability.stopIds.length === 1 && validPredictionDemandStopId(capability.stopIds[0]) &&
+                !window.rideTracking?.getState?.()?.active
+                ? {favoriteId:lineItem.id,routeId:capability.routeId,stopId:capability.stopIds[0]} : null;
+            openTripMap(busData, paradaData, independentInterest ? {independentInterest} : {});
             event.stopPropagation();
         }
 

@@ -162,6 +162,7 @@ function startTripMapSession(busData, paradaData) {
     const session = {
         tripId: busData.routeOnly ? null : String(busData.tripId).trim(),
         routeOnly:busData.routeOnly === true,
+        independentInterest:busData.independentInterest || null,
         shapeId:busData.shapeId || null,
         observationStopId:busData.observationStopId || null,
         routeId: String(busData.routeId || busData.route?.lineaId || busData.route?.routeId || busData.route?.route_id || busData.lineNumber).trim(),

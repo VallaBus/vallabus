@@ -1611,6 +1611,17 @@
         }
     }
 
+    function clearMapContext() {
+        // The route-only observation map cannot identify a GTFS trip/vehicle.
+        // Never keep a stale follow action from the preceding scheduled map.
+        if (state.active) return false;
+        state.mapContext = null;
+        state.lineColor = null;
+        state.lastUpdateHtml = '';
+        render();
+        return true;
+    }
+
     function setMapContext(context) {
         state.mapContext = normalizeContext(context);
         state.lineColor = getLineColor(state.mapContext.lineNumber, state.mapContext.route);
@@ -1680,6 +1691,7 @@
         start,
         stop,
         setMapContext,
+        clearMapContext,
         setLastUpdate,
         onBusPosition: handleBusPosition,
         applyDemoState,
