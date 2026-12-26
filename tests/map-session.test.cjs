@@ -108,3 +108,22 @@ test('invalid boarding coordinates do not create a marker or center the map', ()
     assert.equal(writes.filter(x => x === 'view').length, 1);
     assert.equal(writes.filter(x => x === 'boarding').length, 1);
 });
+
+test('logical map intent ignores programmatic events and preserves trusted user view across automatic route-only replacement',()=>{
+ const {run,writes}=setup();const a=run("startTripMapSession({tripId:'normal',lineNumber:'L01'}, {numero:'470166',latitud:41.618,longitud:-4.726})");
+ run('noteTripMapInteraction({isTrusted:false})');assert.equal(a.viewIntent.userInteracted,false);
+ run('noteTripMapInteraction({isTrusted:true})');assert.equal(a.viewIntent.userInteracted,true);
+ const count=writes.filter(w=>w==='view').length;
+ const b=run("startTripMapSession({routeOnly:true,lineNumber:'L01',routeId:'r',shapeId:'s',viewIntent:mapSession.viewIntent}, {numero:'470166',latitud:41.618,longitud:-4.726})");
+ assert.equal(a.controller.signal.aborted,true);assert.equal(b.viewIntent,a.viewIntent);assert.equal(writes.filter(w=>w==='view').length,count);
+ const fresh=run("startTripMapSession({routeOnly:true,lineNumber:'L01',routeId:'r',shapeId:'s'}, {numero:'470166',latitud:41.618,longitud:-4.726})");
+ assert.notEqual(fresh.viewIntent,a.viewIntent);assert.equal(fresh.viewIntent.userInteracted,false);assert.equal(writes.filter(w=>w==='view').length,count+1);
+});
+
+test('scoped map linked takeover requires one exact identified fresh Unix-second vehicle; malformed rows cannot enable follow',()=>{
+ const {context}=setup(),now=Date.parse('2026-12-26T13:06:02Z'),row={tripId:'exact',vehicleId:'v1',timestamp:now/1000-5,latitud:41.61,longitud:-4.726};
+ assert.equal(context.verifiedScopedLinkedPosition([row],'exact',now),row);
+ for(const rows of [[],[row,{...row,vehicleId:'v2'}],[{...row,tripId:null}],[{...row,tripId:'wrong'}],[{...row,trip_id:'wrong'}],[{...row,tripId:' exact '}],[{...row,tripId:123}],
+  [{...row,vehicleId:null}],[{...row,vehicleId:'x'.repeat(257)}],[{...row,timestamp:null}],[{...row,timestamp:String(row.timestamp)}],[{...row,timestamp:now/1000-90}],
+  [{...row,timestamp:now/1000+1}],[{...row,latitud:91}]])assert.equal(context.verifiedScopedLinkedPosition(rows,'exact',now),null);
+});

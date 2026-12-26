@@ -95,6 +95,7 @@ test('repeated listener binding yields one map action after another card is remo
         section('function addEventListeners(', '/**\n * Combina los datos'),c);
     function card() {
         const el=new EventTarget();
+        el.isConnected=true;
         el.querySelector=()=>null;
         el.firstElementChild={getAttribute:k=>k==='data-trip-id'?'123':null};
         el.classList={add() {},remove() {},contains() {return false;}};
@@ -312,4 +313,28 @@ test('a verified next-day programmed receipt stays visible during midnight rollo
     assert.equal(c.hasValidFutureSchedule(card,now),true);
     c.record.received=now;
     assert.equal(c.hasValidFutureSchedule(card,now),false);
+});
+
+test('explicit independent map uses ordinary card scroll once; detached/aborted and automatic transition do not scroll',()=>{
+ let opens=0;const scrolled=[];
+ const c=vm.createContext({AbortController,WeakMap,setTimeout:()=>0,hasDisplayedObservation:()=>true,
+    openObservedRouteMap:()=>{opens++;return true},scrollToElement:el=>scrolled.push(el)});
+ vm.runInContext('const cardListeners = new WeakMap();'+section('function removeExistingEventListeners(', '/**')+section('function addEventListeners(', '/**\n * Combina los datos'),c);
+ const card=new EventTarget();card.isConnected=true;card.querySelector=()=>null;
+ c.addEventListeners(card,{},'L01','470166','route');card.dispatchEvent(new Event('click'));assert.equal(opens,1);assert.deepEqual(scrolled,[card]);
+ card.isConnected=false;card.dispatchEvent(new Event('click'));assert.equal(opens,1);assert.equal(scrolled.length,1);
+ card.isConnected=true;c.removeExistingEventListeners(card);card.dispatchEvent(new Event('click'));assert.equal(opens,1);
+ c.addEventListeners(card,{},'L01','470166','route');card.dispatchEvent(new Event('click'));assert.equal(opens,2);assert.equal(scrolled.length,2);
+ const auto=section('function applyObservedPayload(', 'function queueObservedArrival(');assert.match(auto,/openObservedRouteMap\(card,\{replaceHistory:true\}\)/);assert.doesNotMatch(auto,/scrollToElement/);
+});
+
+test('schedule scope metadata is retained only for undated primary selection, never an explicit dated fallback',()=>{
+ const c=vm.createContext({selectRouteRows:d=>d.lineas});
+ vm.runInContext(section('function combineBusData(', '// Combina los datos programados'),c);
+ const row={trip_id:'same',stop_sequence:7,llegada:'14:14:00',fechaHoraLlegada:'2026-12-26T14:14:00+01:00',destino:'VALLADOLID',shapeId:'shape',stopId:'opaque'};
+ const route={linea:'L01',horarios:[{...row,shapeId:'first',stop_sequence:2},row]};
+ const current=c.combineBusData({lineas:[route]},'L01','route',true).L01.same.scheduled;
+ assert.equal(current.shapeId,'shape');assert.equal(current.stopId,'opaque');assert.equal(current.stopSequence,7);
+ const dated=c.combineBusData({lineas:[route]},'L01','route',false).L01.same.scheduled;
+ assert.equal(dated.shapeId,undefined);assert.equal(dated.stopSequence,undefined);
 });

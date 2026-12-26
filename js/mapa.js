@@ -103,6 +103,16 @@ let lon = null;
 
 let mapSession = null;
 
+// Track only real interactions with the map surface; Leaflet's own
+// setView/fitBounds events are not evidence of user pan or zoom intent.
+function noteTripMapInteraction(event) {
+    if (event?.isTrusted && isMapSession(mapSession) && mapSession.viewIntent)
+        mapSession.viewIntent.userInteracted = true;
+}
+const tripMapSurface = document.getElementById('busMap');
+for (const event of ['pointerdown','touchstart','wheel','keydown','click'])
+    tripMapSurface?.addEventListener?.(event,noteTripMapInteraction,{capture:true,passive:true});
+
 function isMapSession(session) {
     return Boolean(session && mapSession === session && !session.controller.signal.aborted);
 }
@@ -128,8 +138,9 @@ function clearTripMap() {
 }
 
 function closeTripMapSession() {
+    window.rideTrackingOnboarding?.dismissFor?.(document.getElementById('mapFollowButton'));
     if (!mapSession) return;
-    if (mapSession.routeOnly && typeof clearRouteVehiclePositions === 'function') clearRouteVehiclePositions(mapSession);
+    if (mapSession.routeVehicleState && typeof clearRouteVehiclePositions === 'function') clearRouteVehiclePositions(mapSession);
     mapSession.controller.abort();
     mapSession = null;
     if (window.globalState?.intervalMap) {
@@ -158,12 +169,28 @@ function validBusMapPosition(position, tripId) {
     return validMapPoint(position);
 }
 
+// Unlike legacy trip maps, a scoped scheduled map may also show unlinked
+// vehicles. Only a fresh, explicit and unambiguous linked row can take over.
+function verifiedScopedLinkedPosition(rows,tripId,now=Date.now()) {
+    if (!Array.isArray(rows) || rows.length!==1) return null;
+    const row=rows[0], ids=[row?.tripId,row?.trip_id].filter(id=>id!=null);
+    if (!ids.length || ids.some(id=>typeof id!=='string' || id!==tripId) ||
+        typeof row.vehicleId!=='string' || !row.vehicleId || row.vehicleId.length>256 || row.vehicleId!==row.vehicleId.trim() ||
+        /[\u0000-\u001f\u007f]/.test(row.vehicleId) ||
+        typeof row.timestamp!=='number' || !Number.isFinite(row.timestamp) || row.timestamp<=0 ||
+        row.timestamp*1000>now || now-row.timestamp*1000>=90000 || !validMapPoint(row)) return null;
+    return row;
+}
+
 function startTripMapSession(busData, paradaData) {
+    const viewIntent = busData.viewIntent || {userInteracted:false,initialFitDone:false,initialZoom:myMap.getZoom()};
     closeTripMapSession();
     const session = {
         tripId: busData.routeOnly ? null : String(busData.tripId).trim(),
         routeOnly:busData.routeOnly === true,
+        scheduledShapeScope:busData.scheduledShapeScope || null,
         favoriteId:busData.favoriteId || null,
+        viewIntent,
         independentInterest:busData.independentInterest || null,
         shapeId:busData.shapeId || null,
         observationStopId:busData.observationStopId || null,
@@ -172,14 +199,14 @@ function startTripMapSession(busData, paradaData) {
         controller: new AbortController()
     };
     mapSession = session;
-    if (session.routeOnly && typeof initializeRouteVehiclePositions === 'function')
+    if ((session.routeOnly || session.scheduledShapeScope) && typeof initializeRouteVehiclePositions === 'function')
         initializeRouteVehiclePositions(session,busData.route,busData.lineNumber);
     myMap.invalidateSize();
     const boarding = validMapPoint(paradaData);
     if (boarding) {
         actualizarParada({...paradaData, latitud: boarding.lat, longitud: boarding.lon}, busData.lineNumber, busData.route);
-        myMap.setView([boarding.lat, boarding.lon], myMap.getZoom(), { animate: false });
-    } else if (session.routeOnly) myMap.setView([41.64817,-4.72974],15,{animate:false});
+        if (!viewIntent.userInteracted) myMap.setView([boarding.lat, boarding.lon], myMap.getZoom(), { animate: false });
+    } else if (session.routeOnly && !viewIntent.userInteracted) myMap.setView([41.64817,-4.72974],15,{animate:false});
     return session;
 }
 
@@ -248,7 +275,7 @@ async function updateObservationRouteMap(busData, session) {
         // On success use the exact canonical stop from the validated shape.
         actualizarParada({latitud:point.lat,longitud:point.lon,nombre:exactStop.properties.stop_name || session.stopId},
             busData.lineNumber,busData.route);
-        myMap.setView([point.lat,point.lon],myMap.getZoom(),{animate:false});
+        if (!session.viewIntent?.userInteracted) myMap.setView([point.lat,point.lon],myMap.getZoom(),{animate:false});
         const key = JSON.stringify(ids);
         await Promise.all([
             addRouteShapesToMap(key,busData.lineNumber,busData.route,session,data.shapes),
@@ -262,6 +289,35 @@ async function updateObservationRouteMap(busData, session) {
         if (isMapSession(session)) console.warn('No se pudo cargar el recorrido');
     }
 }
+function completeScheduledMapGeometry(session) {
+    if (!isMapSession(session) || !session.scheduledShapeScope || !session.exactScopeStop ||
+        currentShapesTripId!==session.tripId || currentTripId!==session.tripId) return;
+    if (!session.routeGeometryReady) {
+        const {point,name}=session.exactScopeStop;
+        actualizarParada({latitud:point.lat,longitud:point.lon,nombre:name},session.routePositionLineNumber,session.routePositionRoute);
+        if (!session.viewIntent?.userInteracted) myMap.setView([point.lat,point.lon],myMap.getZoom(),{animate:false});
+        session.routeGeometryReady=true;
+    }
+    if (typeof maybeStartScheduledRoutePositions === 'function') maybeStartScheduledRoutePositions(session);
+}
+function setScheduledMapLinkedPosition(session,busData,linked) {
+    if (!session.scheduledShapeScope) return;
+    const wasLinked=session.linkedPosition;
+    session.linkedPositionKnown=true;
+    session.linkedPosition=linked;
+    if (linked) {
+        if (!wasLinked) {
+            if (typeof clearRouteVehiclePositions === 'function') clearRouteVehiclePositions(session);
+            if (!window.rideTracking?.getState?.()?.active) window.rideTracking?.setMapContext?.(busData);
+        }
+    } else {
+        if (wasLinked && !window.rideTracking?.getState?.()?.active) window.rideTracking?.clearMapContext?.();
+        // Initial normal GPS request is complete. A later 5s normal-trip
+        // poll must not create another independent request; the existing
+        // favorite refresh owns subsequent route interest.
+        if (typeof maybeStartScheduledRoutePositions === 'function') maybeStartScheduledRoutePositions(session);
+    }
+}
 async function updateBusMap(busData, paradaData, centerMap, session = mapSession) {
     if (!isMapSession(session) || session.refresh) return;
     ensureMapTiles();
@@ -269,11 +325,11 @@ async function updateBusMap(busData, paradaData, centerMap, session = mapSession
     // Geometry does not depend on the availability of live positions.
     if (!session.shapesLoading && currentShapesTripId !== session.tripId) {
         session.shapesLoading = addRouteShapesToMap(session.tripId, busData.lineNumber, busData.route, session)
-            .finally(() => { session.shapesLoading = null; });
+            .finally(() => { session.shapesLoading = null; completeScheduledMapGeometry(session); });
     }
     if (!session.stopsLoading && currentTripId !== session.tripId) {
         session.stopsLoading = addStopsToMap(session.tripId, busData.lineNumber, session, busData.route)
-            .finally(() => { session.stopsLoading = null; });
+            .finally(() => { session.stopsLoading = null; completeScheduledMapGeometry(session); });
     }
     session.refresh = (async () => {
         try {
@@ -281,13 +337,18 @@ async function updateBusMap(busData, paradaData, centerMap, session = mapSession
             if (!isMapSession(session)) return;
             const data = await response.json();
             if (!isMapSession(session)) return;
-            const position = data?.[0];
+            const position = session.scheduledShapeScope
+                ? verifiedScopedLinkedPosition(data,session.tripId) : data?.[0];
             const point = validBusMapPosition(position, session.tripId);
             if (!response.ok || !point) {
                 clearBusPosition();
+                setScheduledMapLinkedPosition(session,busData,false);
+                if (session.routeVehicleState?.records.size && typeof setRouteVehicleLabel==='function') setRouteVehicleLabel(session,true);
                 window.rideTracking?.onBusPosition?.(null, busData);
                 return;
             }
+            setScheduledMapLinkedPosition(session,session.scheduledShapeScope
+                ? {...busData,vehicleId:position.vehicleId,matricula:position.matricula || null} : busData,true);
             lat = point.lat;
             lon = point.lon;
             actualizarBus(lat, lon, busData);
@@ -301,6 +362,8 @@ async function updateBusMap(busData, paradaData, centerMap, session = mapSession
         } catch (error) {
             if (!isMapSession(session)) return;
             clearBusPosition();
+            setScheduledMapLinkedPosition(session,busData,false);
+            if (session.routeVehicleState?.records.size && typeof setRouteVehicleLabel==='function') setRouteVehicleLabel(session,true);
             window.rideTracking?.onBusPosition?.(null, busData);
         }
     })();
@@ -614,6 +677,13 @@ async function addStopsToMap(tripId, lineNumber, session, selectedRoute = null, 
                 stopsData = await stopsResponse.json();
             }
             if (!isMapSession(session) || !Array.isArray(stopsData?.features)) return;
+            if (session.scheduledShapeScope) {
+                const exact=stopsData.features.filter(f=>f?.properties?.stop_id===session.observationStopId);
+                const points=exact.map(f=>validMapPoint({longitud:f?.geometry?.coordinates?.[0],latitud:f?.geometry?.coordinates?.[1]}));
+                if (points.length && points.every(p=>p && p.lat===points[0].lat && p.lon===points[0].lon)) {
+                    session.exactScopeStop={point:points[0],name:exact[0].properties.stop_name || session.stopId};
+                }
+            }
 
             // Obtain the list of suppressed stops
             const suppressedStops = await fetchSuppressedStops(session.controller.signal);

@@ -1492,6 +1492,9 @@
         if (state.active) stop('new-trip', { silent: true });
 
         state.active = true;
+        // A selected-trip follow action can never own independent markers.
+        if (typeof mapSession !== 'undefined' && mapSession?.scheduledShapeScope &&
+            typeof clearRouteVehiclePositions === 'function') clearRouteVehiclePositions(mapSession);
         state.phase = 'waiting';
         state.tripId = context.tripId;
         state.lineNumber = context.lineNumber;
@@ -1615,6 +1618,7 @@
         // The route-only observation map cannot identify a GTFS trip/vehicle.
         // Never keep a stale follow action from the preceding scheduled map.
         if (state.active) return false;
+        window.rideTrackingOnboarding?.dismissFor?.(getUi().mapFollowButton);
         state.mapContext = null;
         state.lineColor = null;
         state.lastUpdateHtml = '';

@@ -5,29 +5,63 @@ const ROUTE_POSITION_EMPTY = 'Actualmente no hay datos de ubicación para esta l
 const ROUTE_POSITION_VISIBLE = 'Vehículos de la línea (sin viaje identificado)';
 const routePositionDemands = new Map();
 
+// Exact primary schedule row selected by the existing card renderer. A
+// dated/future fallback never carries these optional undated-only fields.
+function scheduledRoutePositionScope(row,tripId,route,receipt,favoriteId,now=Date.now()) {
+    if (!row?.shapeId || !row.stopId || row.tripId!==tripId || !favoriteId ||
+        !Number.isInteger(row.stopSequence) || row.stopSequence<0 || receipt?.realtime ||
+        receipt?.scheduled!==Date.parse(row.fechaHoraLlegada) || receipt.scheduled<=now ||
+        !/^[a-zA-Z0-9:_-]{1,256}$/.test(row.shapeId) ||
+        !validPredictionDemandStopId(row.stopId) || window.rideTracking?.getState?.()?.active) return null;
+    const cap=validatedRouteObservations(route);
+    if (!cap?.shapePositions || cap.stopIds.length!==1 || cap.stopIds[0]!==row.stopId) return null;
+    const hour=/^(\d{1,3}):[0-5]\d:[0-5]\d$/.exec(row.llegada || '');
+    if (!hour) return null;
+    const madrid=new Intl.DateTimeFormat('en-CA',{timeZone:'Europe/Madrid',year:'numeric',month:'2-digit',day:'2-digit'});
+    const day=value=>{const parts=Object.fromEntries(madrid.formatToParts(new Date(value)).map(p=>[p.type,p.value]));return Date.UTC(+parts.year,+parts.month-1,+parts.day);};
+    if (day(receipt.scheduled)-Math.floor(Number(hour[1])/24)*86400000!==day(now)) return null;
+    return {routeId:cap.routeId,shapeId:row.shapeId,stopId:row.stopId,tripId,stopSequence:row.stopSequence,arrival:receipt.scheduled,favoriteId};
+}
+function scopedRouteVehicleMap(session) {
+    return !!(session?.routeOnly || session?.scheduledShapeScope);
+}
 function routePositionCapability(session, route, capability = validatedRouteObservations(route)) {
-    return !!(session?.routeOnly && typeof session.shapeId==='string' && /^[a-zA-Z0-9:_-]{1,256}$/.test(session.shapeId) && session.observationStopId &&
+    return !!(scopedRouteVehicleMap(session) && typeof session.shapeId==='string' && /^[a-zA-Z0-9:_-]{1,256}$/.test(session.shapeId) && session.observationStopId &&
         capability?.shapePositions === true && capability.routeId === session.routeId &&
-        routeIdOf(route) === session.routeId && capability.stopIds.includes(session.observationStopId));
+        routeIdOf(route) === session.routeId && capability.stopIds.includes(session.observationStopId) &&
+        (session.routeOnly || capability.stopIds.length===1));
 }
 function initializeRouteVehiclePositions(session, route, lineNumber) {
-    if (!session?.routeOnly) return;
+    if (!scopedRouteVehicleMap(session)) return;
     session.routePositionRoute = route;
     session.routePositionLineNumber = lineNumber;
     session.routePositionsAllowed = routePositionCapability(session,route);
     session.routeVehicleState = {records:new Map(),rejected:new Map(),markers:new Map(),layer:null,
-        controller:null,recheck:null,expiry:null,lastRead:null,engaged:session.routePositionsAllowed};
+        controller:null,recheck:null,expiry:null,lastRead:null,latestReceipt:null,emptyAt:null,engaged:session.routePositionsAllowed};
 }
 function activeRouteVehicleMap(session) {
-    return !!(isMapSession(session) && session.routeOnly && session.routeGeometryReady &&
+    return !!(isMapSession(session) && scopedRouteVehicleMap(session) && session.routeGeometryReady &&
+        (session.routeOnly || (session.linkedPositionKnown && !session.linkedPosition)) &&
         session.routePositionsAllowed && session.routeVehicleState &&
         document.visibilityState === 'visible' && document.querySelector('#mapContainer.show') &&
         !window.rideTracking?.getState?.()?.active);
 }
 function setRouteVehicleLabel(session, hasPositions) {
-    if (!isMapSession(session) || !session.routeOnly) return;
+    if (!isMapSession(session) || !scopedRouteVehicleMap(session) || session.linkedPosition) return;
     const label = document.getElementById('busMapLastUpdate');
-    if (label) label.textContent = hasPositions ? ROUTE_POSITION_VISIBLE : ROUTE_POSITION_EMPTY;
+    if (!label) return;
+    if (!hasPositions || !session.routeVehicleState?.records.size) {
+        label.textContent = ROUTE_POSITION_EMPTY;
+        return;
+    }
+    const now=Date.now(), records=[...session.routeVehicleState.records.values()];
+    // The operator does not supply measurement timestamps for these vehicles.
+    // Report the oldest current receipt, including the upstream age bound.
+    const age=Math.max(0,Math.floor(Math.max(...records.map(row=>now-Math.min(row.received,row.expires-90000)))/1000));
+    const elapsed=age<60 ? `${age}s` : `${Math.floor(age/60)} min ${age%60}s`;
+    label.innerHTML=records.length===1
+        ? `Última ubicación <strong>aproximada</strong>. Recibida hace ${elapsed}`
+        : `Ubicaciones <strong>aproximadas</strong>. La más antigua, recibida hace ${elapsed}`;
 }
 function clearRouteVehiclePositions(session) {
     const state=session?.routeVehicleState;
@@ -43,14 +77,28 @@ function clearRouteVehiclePositions(session) {
 
 // Each response must explicitly identify the same route/shape and an unlinked
 // vehicle. Receipt is immutable and is never substituted for GPS timestamp.
+function retainedRoutePositionProof(payload) {
+    const coverage=Array.isArray(payload?.coverage) ? payload.coverage : [];
+    const proofFields=c=>c!==null && typeof c==='object' &&
+        (Object.prototype.hasOwnProperty.call(c,'retained') || Object.prototype.hasOwnProperty.call(c,'retainedReason'));
+    const requested=payload?.state==='retained' || coverage.some(proofFields) || proofFields(payload?.coverage);
+    if (!requested) return null;
+    const c=coverage[0], reasons=['network','http','budget','queue'];
+    const reason=payload.state==='pending' ? ['pending',...reasons].includes(c?.retainedReason)
+        : payload.state==='retained' && reasons.includes(c?.retainedReason);
+    return !!(coverage.length===1 && c?.sourceCoverage==='unknown' && c.partial===true && c.retained===true && reason);
+}
 function validatedRouteVehicleRows(payload,session,now = Date.now()) {
-    if (payload?.version !== 1 || !['pending','fresh','unavailable'].includes(payload.state) ||
-        !Array.isArray(payload.positions)) return null;
+    const proof=retainedRoutePositionProof(payload);
+    const invalidRetained=()=>({records:new Map(),conflicts:new Map(),invalidRetained:true});
+    if (payload?.version !== 1 || !['pending','fresh','unavailable','retained'].includes(payload.state) ||
+        !Array.isArray(payload.positions)) return proof!==null ? invalidRetained() : null;
     const records=new Map(), conflicts=new Map();
+    if (proof===false) return invalidRetained();
     if (payload.state === 'unavailable') return {records,conflicts};
     for (const row of payload.positions) {
         if (row?.lineaId !== session.routeId || row.shapeId !== session.shapeId || row.tripId !== null ||
-            row.trip_id != null || typeof row.vehicleId !== 'string' || row.vehicleId.length > 256 ||
+            row.trip_id != null || (proof===true && row.timestamp!=null) || typeof row.vehicleId !== 'string' || row.vehicleId.length > 256 ||
             !row.vehicleId.trim() || row.vehicleId !== row.vehicleId.trim() || /[\u0000-\u001f\u007f]/.test(row.vehicleId) ||
             typeof row.latitud !== 'number' || typeof row.longitud !== 'number' ||
             typeof row.ageSeconds !== 'number' || !Number.isFinite(row.ageSeconds) || row.ageSeconds < 0 || row.ageSeconds >= 90) continue;
@@ -66,10 +114,45 @@ function validatedRouteVehicleRows(payload,session,now = Date.now()) {
         if (conflict !== undefined) conflicts.delete(id);
         records.set(id,{...point,received,expires});
     }
+    if (proof===true) {
+        // A retained result is one whole previously verified positive cohort,
+        // never a best-effort mixture of partial or conflicting rows.
+        if (!records.size || records.size!==payload.positions.length || conflicts.size ||
+            new Set([...records.values()].map(row=>row.received)).size!==1) return {...invalidRetained(),conflicts};
+        return {records,conflicts,retained:true};
+    }
     return {records,conflicts};
 }
+// Only the first verified set may widen the map enough to show both the
+// boarding pin and independent vehicle(s). Never follow moving vehicles or
+// override a real user map interaction, including one before auto-transition.
+function fitInitialRouteVehicleView(session) {
+    if (!activeRouteVehicleMap(session) || !session.viewIntent || session.viewIntent.initialFitDone ||
+        typeof paradaMarker === 'undefined' || !paradaMarker || !session.routeVehicleState.records.size) return;
+    const intent = session.viewIntent;
+    const board = paradaMarker.getLatLng();
+    const points = [[board.lat,board.lng],...[...session.routeVehicleState.records.values()].map(row=>[row.lat,row.lon])];
+    if (!points.every(([lat,lon])=>validMapPoint({latitud:lat,longitud:lon}))) return;
+    if (intent.userInteracted) {intent.initialFitDone=true;return;}
+    const size=myMap.getSize();
+    const left=34,top=56,right=34,bottom=52;
+    if (size.x <= left+right || size.y <= top+bottom) return;
+    // Consume this one opportunity even if all the points already fit.
+    intent.initialFitDone=true;
+    if (points.every(point=>{
+        const p=myMap.latLngToContainerPoint(point);
+        return p.x>=left&&p.x<=size.x-right&&p.y>=top&&p.y<=size.y-bottom;
+    })) return;
+    const currentZoom=myMap.getZoom();
+    if (!Number.isFinite(currentZoom)) return;
+    const maxZoom=Number.isFinite(intent.initialZoom)?Math.min(intent.initialZoom,currentZoom):currentZoom;
+    myMap.fitBounds(L.latLngBounds(points),{maxZoom,paddingTopLeft:[left,top],paddingBottomRight:[right,bottom],animate:false});
+}
 function paintRouteVehiclePositions(session) {
-    if (!activeRouteVehicleMap(session)) return;
+    if (!activeRouteVehicleMap(session)) {
+        if (isMapSession(session) && session.scheduledShapeScope && session.routeVehicleState) clearRouteVehiclePositions(session);
+        return;
+    }
     const state=session.routeVehicleState,now=Date.now();
     clearTimeout(state.expiry);state.expiry=null;
     for (const [id,row] of state.records) if (row.expires <= now) state.records.delete(id);
@@ -95,8 +178,9 @@ function paintRouteVehiclePositions(session) {
         }
     }
     setRouteVehicleLabel(session,true);
+    fitInitialRouteVehicleView(session);
     const earliest=Math.min(...[...state.records.values()].map(row=>row.expires));
-    state.expiry=setTimeout(()=>paintRouteVehiclePositions(session),Math.max(0,earliest-now));
+    state.expiry=setTimeout(()=>paintRouteVehiclePositions(session),Math.max(1,Math.min(1000,earliest-now)));
 }
 function applyRouteVehiclePositions(payload,session) {
     if (!activeRouteVehicleMap(session)) return false;
@@ -105,7 +189,27 @@ function applyRouteVehiclePositions(payload,session) {
     const state=session.routeVehicleState;
     // Pending may contain a current partial set. Preserve only still-valid
     // previous rows until original expiry; fresh replaces missing vehicles.
-    const next=payload.state==='pending' ? new Map(state.records) : new Map();
+    if (rows.invalidRetained) {
+        for (const [id,received] of rows.conflicts) state.rejected.set(id,Math.max(received,state.rejected.get(id)??-Infinity));
+        state.records=new Map();paintRouteVehiclePositions(session);return false;
+    }
+    if (rows.retained) {
+        const receipt=rows.records.values().next().value.received;
+        // A delayed retained response must not supersede a newer known
+        // receipt or revive a cohort after a confirmed fresh empty result.
+        if ((state.latestReceipt!==null && receipt<state.latestReceipt) ||
+            (state.emptyAt!==null && receipt<=state.emptyAt)) return false;
+        for (const [id,row] of rows.records) {
+            const prior=state.records.get(id), rejected=state.rejected.get(id);
+            if ((rejected!==undefined && receipt<=rejected) ||
+                (prior && prior.received===receipt && (prior.lat!==row.lat || prior.lon!==row.lon))) {
+                state.rejected.set(id,Math.max(receipt,rejected??-Infinity));
+                state.records=new Map();paintRouteVehiclePositions(session);return false;
+            }
+        }
+    }
+    if (payload.state==='fresh' && !payload.positions.length) state.emptyAt=Date.now();
+    const next=payload.state==='pending' && !rows.retained ? new Map(state.records) : new Map();
     for (const [id,received] of rows.conflicts) if ((state.records.get(id)?.received ?? -Infinity) <= received) {
         next.delete(id);state.rejected.set(id,Math.max(received,state.rejected.get(id)??-Infinity));
     }
@@ -117,6 +221,11 @@ function applyRouteVehiclePositions(payload,session) {
         if (prior && prior.received===row.received && (prior.lat!==row.lat || prior.lon!==row.lon)) {next.delete(id);state.rejected.set(id,row.received);continue;}
         next.set(id,prior?.received===row.received ? {...row,expires:Math.min(prior.expires,row.expires)} : row);
     }
+    for (const row of next.values()) state.latestReceipt=Math.max(state.latestReceipt??-Infinity,row.received);
+    // A genuinely newer authoritative positive permits its subsequent
+    // retained replay; receipt itself remains immutable.
+    if (payload.state==='fresh' && next.size && state.emptyAt!==null &&
+        [...next.values()].every(row=>row.received>state.emptyAt)) state.emptyAt=null;
     state.records=next;paintRouteVehiclePositions(session);return true;
 }
 function reserveRoutePositionDemand(session,now) {
@@ -156,7 +265,7 @@ async function refreshRouteVehiclePositions(session,{recheck=false}={}) {
 }
 function revalidateRoutePositionsForFavorite(card,route,capability) {
     const session=typeof mapSession!=='undefined' ? mapSession : null;
-    if (!session?.routeOnly || session.favoriteId!==card?.id) return;
+    if (!scopedRouteVehicleMap(session) || session.favoriteId!==card?.id || !session.routeVehicleState) return;
     session.routePositionsAllowed=routePositionCapability(session,route,capability);
     if (!session.routePositionsAllowed) {clearRouteVehiclePositions(session);return;}
     session.routePositionRoute=route;
@@ -165,7 +274,16 @@ function revalidateRoutePositionsForFavorite(card,route,capability) {
     // not by a new GPS interval or by urban/list-only rendering.
     void refreshRouteVehiclePositions(session);
 }
+
+function maybeStartScheduledRoutePositions(session) {
+    if (!session?.scheduledShapeScope || session.scheduledInitialPositionStarted ||
+        !activeRouteVehicleMap(session)) return;
+    // One initial opportunity belongs to this logical scheduled map, not
+    // mutable marker/cache state. Only the favorite refresh resumes later.
+    session.scheduledInitialPositionStarted=true;
+    void refreshRouteVehiclePositions(session);
+}
 document.addEventListener('visibilitychange',()=>{
     const session=typeof mapSession!=='undefined' ? mapSession : null;
-    if (document.visibilityState==='hidden' && session?.routeOnly) clearRouteVehiclePositions(session);
+    if (document.visibilityState==='hidden' && scopedRouteVehicleMap(session)) clearRouteVehiclePositions(session);
 });

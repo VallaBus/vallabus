@@ -9,6 +9,8 @@
     let dialog = null;
     let previousFocus = null;
     let repositionTimer = null;
+    let pendingTarget = null;
+    let pendingToken = 0;
 
     function hasSeenOnboarding() {
         if (forceOnboarding) return false;
@@ -28,8 +30,21 @@
         }
     }
 
+    function eligibleTarget(target) {
+        if (!target?.isConnected || target.hidden || !document.body.contains(target)) return false;
+        if (target.id === 'mapFollowButton') {
+            // A scheduled/linked trip must still own the open map. Route-only
+            // observations and a closed map cannot offer trip following.
+            if (!document.getElementById('mapContainer')?.classList.contains('show') ||
+                typeof mapSession === 'undefined' || !mapSession?.tripId || mapSession.routeOnly) return false;
+        }
+        const rect = target.getBoundingClientRect();
+        return !!(rect.width && rect.height);
+    }
+
     function positionSpotlight() {
-        if (!activeTarget || !spotlight || !document.body.contains(activeTarget)) return;
+        if (!activeTarget || !spotlight) return;
+        if (!eligibleTarget(activeTarget)) { destroy({ mark: false, restoreFocus: false }); return; }
         const rect = activeTarget.getBoundingClientRect();
         spotlight.style.left = `${Math.max(6, rect.left - 6)}px`;
         spotlight.style.top = `${Math.max(6, rect.top - 6)}px`;
@@ -84,16 +99,21 @@
         // Recalculamos al terminar para que el foco quede sobre el botón real.
         repositionTimer = window.setTimeout(positionSpotlight, 560);
 
-        dialog.querySelector('.ride-onboarding-primary').addEventListener('click', () => {
-            const selectedTarget = activeTarget;
+        const ownDialog = dialog;
+        const ownsDialog = () => dialog === ownDialog && activeTarget === target;
+        ownDialog.querySelector('.ride-onboarding-primary').addEventListener('click', () => {
+            if (!ownsDialog()) return;
+            const selectedTarget = target;
+            if (!eligibleTarget(selectedTarget)) { destroy({ mark: false, restoreFocus: false }); return; }
             destroy({ restoreFocus: false });
             selectedTarget?.click();
         });
-        dialog.querySelector('.ride-onboarding-secondary').addEventListener('click', () => destroy());
-        dialog.addEventListener('keydown', event => {
+        ownDialog.querySelector('.ride-onboarding-secondary').addEventListener('click', () => { if (ownsDialog()) destroy(); });
+        ownDialog.addEventListener('keydown', event => {
+            if (!ownsDialog()) return;
             if (event.key === 'Escape') destroy();
             if (event.key !== 'Tab') return;
-            const buttons = [...dialog.querySelectorAll('button')];
+            const buttons = [...ownDialog.querySelectorAll('button')];
             if (!buttons.length) return;
             const currentIndex = buttons.indexOf(document.activeElement);
             const nextIndex = event.shiftKey
@@ -108,13 +128,23 @@
     }
 
     function consider(target) {
-        if (!target || dialog || hasSeenOnboarding()) return;
+        if (!target || dialog || pendingTarget || hasSeenOnboarding()) return;
+        pendingTarget = target;
+        const token = ++pendingToken;
         requestAnimationFrame(() => {
-            if (dialog || hasSeenOnboarding() || !target.isConnected || target.hidden) return;
-            const rect = target.getBoundingClientRect();
-            if (!rect.width || !rect.height) return;
+            if (token !== pendingToken) return;
+            pendingTarget = null;
+            if (dialog || hasSeenOnboarding() || !eligibleTarget(target)) return;
             createDialog(target);
         });
+    }
+
+    // Automatic surface invalidation is not a user dismissal: don't consume
+    // the one-time tour or focus a hidden/orphaned follow button.
+    function dismissFor(target) {
+        if (!target) return;
+        if (pendingTarget === target) { pendingTarget = null; ++pendingToken; }
+        if (activeTarget === target) destroy({ mark: false, restoreFocus: false });
     }
 
     function complete() {
@@ -122,7 +152,7 @@
         destroy({ mark: false, restoreFocus: false });
     }
 
-    window.rideTrackingOnboarding = { consider, complete, reset: () => {
+    window.rideTrackingOnboarding = { consider, complete, dismissFor, reset: () => {
         try { localStorage.removeItem(STORAGE_KEY); } catch (_error) { /* noop */ }
         destroy({ mark: false });
     } };

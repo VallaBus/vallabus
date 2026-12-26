@@ -2314,7 +2314,7 @@ async function fetchBusTime(stopNumber, lineNumber, lineItem, allAlerts, routeId
         }
         const effectiveRouteId = routeId || routeIdOf(selectedRows[0]);
         if (!futurePass) queueObservedArrival(lineItem,selectedRows[0],generation,scheduledData.parada?.[0]);
-        const combinedData = combineBusData({lineas: selectedRows}, lineNumber, effectiveRouteId);
+        const combinedData = combineBusData({lineas: selectedRows}, lineNumber, effectiveRouteId, true);
         let busesLinea = combinedData[lineNumber];
 
         // Si no hay datos para esa línea, no hacemos nada
@@ -2608,7 +2608,7 @@ async function fetchBusTime(stopNumber, lineNumber, lineItem, allAlerts, routeId
         const selectedTrip = busIdentity(busMasCercano?.trip_id);
         const initialVehicle = selectedCardVehicle(vehicleSnapshots.get(lineItem),selectedTrip,busMasCercano?.realTime,received);
         setCardVehicleSnapshot(lineItem,initialVehicle.record);
-        addEventListeners(lineItem, { ...scheduledData, lineas: selectedRows }, lineNumber, stopNumber, busMasCercano?.route);
+        addEventListeners(lineItem, { ...scheduledData, lineas: selectedRows }, lineNumber, stopNumber, busMasCercano?.route, busMasCercano?.scheduled);
 
         lineItem.classList.remove('skeleton', 'skeleton-text');
         const initialBuses = knownNextBuses(busMasCercano, busesLinea, lineNumber, 2, effectiveRouteId, received);
@@ -2737,6 +2737,9 @@ function openTripMap(busData, paradaData, options = {}) {
         ...busData,
         tripId,
         routeOnly,
+        // The automatic scheduled→observed replacement is the same logical
+        // map; explicit new opens start a fresh view intent.
+        viewIntent:options.replaceHistory === true ? mapSession?.viewIntent : null,
         independentInterest:routeOnly ? null : options.independentInterest || null,
         stopNumber: busData.stopNumber ?? paradaData?.numero ?? '',
         stopName: paradaData?.nombre || busData.stopName || '',
@@ -2749,8 +2752,8 @@ function openTripMap(busData, paradaData, options = {}) {
 
     // Mostrar el mapa y compartir el contexto con el MVP de seguimiento.
     mapBox.classList.add('show');
-    if (routeOnly) window.rideTracking?.clearMapContext?.();
-    if (!routeOnly && typeof window.rideTracking?.setMapContext === 'function') {
+    if (routeOnly || mapContext.scheduledShapeScope) window.rideTracking?.clearMapContext?.();
+    if (!routeOnly && !mapContext.scheduledShapeScope && typeof window.rideTracking?.setMapContext === 'function') {
         window.rideTracking.setMapContext(mapContext);
     }
     const session = startTripMapSession(mapContext, paradaData);
@@ -2818,7 +2821,7 @@ function openObservedRouteMap(card,options = {}) {
 }
 
 
-function addEventListeners(lineItem, scheduledData, lineNumber, stopNumber, route = null) {
+function addEventListeners(lineItem, scheduledData, lineNumber, stopNumber, route = null, selectedSchedule = null) {
     removeExistingEventListeners(lineItem);
     const owner = new AbortController();
     cardListeners.set(lineItem, owner);
@@ -2845,9 +2848,13 @@ function addEventListeners(lineItem, scheduledData, lineNumber, stopNumber, rout
 
     // Add lineItem listener para mostrar el mapa al hacer clic
     const lineItemListener = function (event) {
+        if (!lineItem.isConnected || owner.signal.aborted) return;
         if (hasDisplayedObservation(lineItem)) {
             event.stopPropagation();
-            if (openObservedRouteMap(lineItem)) return;
+            if (openObservedRouteMap(lineItem)) {
+                if (lineItem.isConnected) scrollToElement(this);
+                return;
+            }
             clearObservedArrival(lineItem);
         }
         // Obtenemos el tripId del elemento hermano llamado .linea
@@ -2864,7 +2871,7 @@ function addEventListeners(lineItem, scheduledData, lineNumber, stopNumber, rout
 
         if (tripId && tripId !== 'undefined' && tripId !== 'null') {
             const lineData = route || scheduledData?.lineas?.find(line => String(line.linea) === String(lineNumber));
-            const scheduledTrip = lineData?.horarios?.find(schedule => String(schedule.trip_id) === String(tripId));
+            const scheduledTrip = selectedSchedule?.shapeId && selectedSchedule?.stopId && selectedSchedule.tripId === tripId ? selectedSchedule : lineData?.horarios?.find(schedule => String(schedule.trip_id) === String(tripId));
             const realtimeTrip = lineData?.realtime?.find(realtime => String(realtime.trip_id) === String(tripId));
             const paradaData = {
                 latitud: scheduledData.parada[0].latitud,
@@ -2897,6 +2904,15 @@ function addEventListeners(lineItem, scheduledData, lineNumber, stopNumber, rout
                 capability.stopIds.length === 1 && validPredictionDemandStopId(capability.stopIds[0]) &&
                 !window.rideTracking?.getState?.()?.active
                 ? {favoriteId:lineItem.id,routeId:capability.routeId,stopId:capability.stopIds[0]} : null;
+            const scoped = scheduledCard && selectedSchedule && typeof scheduledRoutePositionScope === 'function'
+                ? scheduledRoutePositionScope(selectedSchedule,tripId,lineData,refreshState.receipts.get(lineItem),lineItem.id) : null;
+            if (scoped) {
+                busData.scheduledShapeScope=scoped;
+                busData.favoriteId=lineItem.id;
+                busData.routeId=scoped.routeId;
+                busData.shapeId=scoped.shapeId;
+                busData.observationStopId=scoped.stopId;
+            }
             openTripMap(busData, paradaData, independentInterest ? {independentInterest} : {});
             event.stopPropagation();
         }
@@ -2917,7 +2933,7 @@ function addEventListeners(lineItem, scheduledData, lineNumber, stopNumber, rout
  * 
  * @throws {Error} Si no se proporciona un objeto válido de datos programados.
  */
-function combineBusData(scheduledData, requestedCode = null, routeId = null) {
+function combineBusData(scheduledData, requestedCode = null, routeId = null, undatedPrimary = false) {
     if (requestedCode !== null) scheduledData = {lineas: selectRouteRows(scheduledData, requestedCode, routeId)};
     let combined = {};
 
@@ -2939,7 +2955,10 @@ function combineBusData(scheduledData, requestedCode = null, routeId = null) {
                     llegada: schedule.llegada,
                     fechaHoraLlegada: schedule.fechaHoraLlegada,
                     tripId: schedule.trip_id ? schedule.trip_id.toString() : undefined,
-                    destino: schedule.destino
+                    destino: schedule.destino,
+                    ...(undatedPrimary && schedule.shapeId && schedule.stopId
+                        ? {shapeId:schedule.shapeId,stopId:schedule.stopId,stopSequence:schedule.stop_sequence}
+                        : {})
                 };
             });
         }
