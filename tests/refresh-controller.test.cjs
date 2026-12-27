@@ -338,3 +338,54 @@ test('schedule scope metadata is retained only for undated primary selection, ne
  const dated=c.combineBusData({lineas:[route]},'L01','route',false).L01.same.scheduled;
  assert.equal(dated.shapeId,undefined);assert.equal(dated.stopSequence,undefined);
 });
+
+test('opted elapsed service cohorts preserve calendar proof and retain previous-day upcoming rows without extra queries',async()=>{
+ const routeSource=fs.readFileSync(__dirname+'/../js/route-metadata.js','utf8');
+ class Clock extends Date{constructor(...a){super(...(a.length?a:['2027-03-27T23:09:59Z']));}static now(){return Date.parse('2027-03-27T23:09:59Z');}}
+ const row=(trip_id,serviceDate,llegada,fechaHoraLlegada)=>({trip_id,serviceDate,llegada,fechaHoraLlegada,destino:'TEST'});
+ const first=row('first','20270328','01:10:00','2027-03-28T00:10:00+01:00');
+ const later=row('later','20270328','09:00:00','2027-03-28T09:00:00+02:00');
+ const previous=row('previous','20270327','25:50:00','2027-03-28T01:50:00+01:00');
+ const previousLater=row('previous2','20270327','27:00:00','2027-03-28T04:00:00+02:00');
+ const schedules=(date,...horarios)=>({parada:[{datosFecha:date}],lineas:[{linea:'QA',lineaId:'route',horarios,realtime:[]}]});
+ const calls=[],c=vm.createContext({Date:Clock,fetchScheduledBuses:async(s,l,d)=>{calls.push(d);return schedules('20270327',previous,previousLater);},busIdentity:id=>id,nextRowRealtimeRemaining:()=>0});
+ vm.runInContext(routeSource,c);
+ vm.runInContext(section('function combineBusData(', '// Combina los datos programados')+section('async function elegirBusMasCercano(', '/**\n * Obtiene los buses siguientes')+'\n'+section('function knownNextBuses(', '/**\n * Elimina una línea'),c);
+ const primary=c.combineBusData(schedules('20270328',first,later),'QA','route',true).QA;
+ assert.equal(primary.first.scheduled.serviceDate,'20270328');
+ const selected=await c.elegirBusMasCercano(primary,'stop','QA','route','route');
+ assert.equal(selected.trip_id,'first');
+ assert.deepEqual(calls,['20270327']);
+ const next=await c.getNextBuses(selected,primary,'stop','QA',2,'route','route');
+ assert.deepEqual(Array.from(next,b=>b.scheduled.tripId),['previous','previous2']);
+ assert.deepEqual(calls,['20270327']);
+});
+
+test('explicit reused trip IDs retain earliest future static row without RT or map scope; wrong dated next cannot blend',async()=>{
+ const source=fs.readFileSync(__dirname+'/../js/route-metadata.js','utf8');
+ class Clock extends Date{constructor(...a){super(...(a.length?a:['2027-03-27T23:09:59Z']));}static now(){return Date.parse('2027-03-27T23:09:59Z');}}
+ const row=(trip_id,serviceDate,llegada,fechaHoraLlegada)=>({trip_id,serviceDate,llegada,fechaHoraLlegada,destino:'TEST',shapeId:'shape',stopId:'opaque',stop_sequence:2});
+ const first=row('first','20270328','01:10:00','2027-03-28T00:10:00+01:00');
+ const earlier=row('reuse','20270327','25:50:00','2027-03-28T01:50:00+01:00');
+ const later=row('reuse','20270328','04:00:00','2027-03-28T04:00:00+02:00');
+ const wrong=row('wrong','20270329','09:00:00','2027-03-29T09:00:00+02:00');
+ const schedules=(date,...horarios)=>({parada:[{datosFecha:date}],lineas:[{linea:'QA',lineaId:'route',horarios,realtime:[{trip_id:'reuse',fechaHoraLlegada:later.fechaHoraLlegada}]}]});
+ const c=vm.createContext({Date:Clock,fetchScheduledBuses:async()=>schedules('20270329',wrong),busIdentity:id=>id,nextRowRealtimeRemaining:()=>1});
+ vm.runInContext(source,c);
+ vm.runInContext(section('function combineBusData(', '// Combina los datos programados')+section('function knownNextBuses(', '/**\n * Elimina una línea'),c);
+ for(const rows of [[earlier,later],[later,earlier]]){
+  const bus=c.combineBusData(schedules('20270328',...rows),'QA','route',true).QA.reuse;
+  assert.equal(bus.scheduled.fechaHoraLlegada,earlier.fechaHoraLlegada);
+  assert.equal(bus.scheduled.shapeId,undefined);assert.equal(bus.realTime,null);
+ }
+ const malformed={...later,serviceDate:'20270230'};
+ const bad=c.combineBusData(schedules('20270328',malformed),'QA','route',true).QA;
+ assert.equal(bad.reuse,undefined);
+ const primary=c.combineBusData(schedules('20270328',first,later),'QA','route',true).QA;
+ const previous=c.combineBusData(schedules('20270327',earlier),'QA','route').QA;
+ const selected={...primary.first,trip_id:'first',elapsedOvernightRows:previous};
+ let result=c.knownNextBuses(selected,primary,'QA',2,'route',Clock.now(),null,Clock.now());
+ assert.equal(result.length,1);assert.equal(result[0].scheduled.fechaHoraLlegada,earlier.fechaHoraLlegada);assert.equal(result[0].realTime,null);
+ result=await c.getNextBuses(selected,primary,'stop','QA',2,'route','route');
+ assert.equal(result.length,1);assert.equal(result[0].scheduled.tripId,'reuse');
+});

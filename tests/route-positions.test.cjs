@@ -199,3 +199,11 @@ test('merged scheduled GPS and retention share one cadence, linked takeover clea
  assert.equal(h.c.applyRouteVehiclePositions(retainedBody([{...fixture(),ageSeconds:30}]),s),false);
  assert.equal(s.routeVehicleState.markers.size,0);assert.equal(h.calls.length,2);
 });
+
+test('scheduled GPS uses explicit exact service day, date-specific previous and malformed rows remain ineligible',()=>{
+ const h=harness(),row={shapeId,stopId,tripId:'trip-exact',stopSequence:9,llegada:'01:50:00',fechaHoraLlegada:'2027-10-31T02:50:00+02:00',serviceDate:'20271031'};
+ const now=Date.parse('2027-10-31T00:40:00Z'),receipt={realtime:false,scheduled:Date.parse(row.fechaHoraLlegada)};
+ assert.equal(h.c.scheduledRoutePositionScope(row,row.tripId,meta,receipt,'favorite',now).shapeId,shapeId);
+ assert.equal(h.c.scheduledRoutePositionScope({...row,serviceDate:'20271030'},row.tripId,meta,receipt,'favorite',now),null);
+ assert.equal(h.c.scheduledRoutePositionScope({...row,serviceDate:'bad'},row.tripId,meta,receipt,'favorite',now),null);
+});

@@ -143,6 +143,40 @@ function predictionDemandStopBatches(ids) {
     return batches;
 }
 
+// An opted elapsed GTFS schedule carries its calendar service day separately
+// from the actual arrival's civil day. Legacy rows deliberately omit it.
+function explicitScheduleServiceDate(row) {
+    if (!row || !Object.prototype.hasOwnProperty.call(row,'serviceDate')) return undefined;
+    const value=row.serviceDate;
+    if (typeof value!=='string' || !/^\d{8}$/.test(value)) return null;
+    const y=Number(value.slice(0,4)),m=Number(value.slice(4,6)),d=Number(value.slice(6,8));
+    const date=new Date(Date.UTC(y,m-1,d));
+    if (date.getUTCFullYear()!==y || date.getUTCMonth()!==m-1 || date.getUTCDate()!==d) return null;
+    if (typeof row.llegada!=='string' || !/^\d{1,3}:[0-5]\d:[0-5]\d$/.test(row.llegada)) return null;
+    const instant=row.fechaHoraLlegada;
+    const iso=typeof instant==='string' && /^(\d{4})-(\d{2})-(\d{2})T([01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,3})?(?:Z|[+-](?:0\d|1[0-4]):[0-5]\d)$/.exec(instant);
+    if (!iso || !Number.isFinite(Date.parse(instant)) || /[+-]14:(?!00$)/.test(instant)) return null;
+    const civil=new Date(Date.UTC(+iso[1],+iso[2]-1,+iso[3]));
+    if (civil.getUTCFullYear()!==+iso[1] || civil.getUTCMonth()!==+iso[2]-1 || civil.getUTCDate()!==+iso[3]) return null;
+    return value;
+}
+const scheduleMadridClockFormatter = new Intl.DateTimeFormat('es-ES',{
+    timeZone:'Europe/Madrid',hour:'2-digit',minute:'2-digit',hourCycle:'h23'
+});
+function scheduledClockLabel(row) {
+    const serviceDate=explicitScheduleServiceDate(row);
+    if (serviceDate!==undefined) {
+        if (serviceDate===null) return null;
+        const parts=Object.fromEntries(scheduleMadridClockFormatter.formatToParts(new Date(row.fechaHoraLlegada)).map(p=>[p.type,p.value]));
+        return `${parts.hour}:${parts.minute}`;
+    }
+    // Preserve existing legacy service-clock formatting.
+    if (typeof row?.llegada!=='string') return null;
+    const parts=row.llegada.split(':');
+    if (parts[0]>23) parts[0]=parts[0]-24;
+    return `${parts[0]}:${parts[1]}`;
+}
+
 // Wire times are ISO 8601 UTC; numbers without an agreed unit are not interpreted.
 function observationTime(value) {
     if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/.test(value)) return NaN;

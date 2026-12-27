@@ -110,3 +110,24 @@ test('nearby popup preserves existing sorted line order for both stages without 
     assert.deepEqual(stop.lineas.ordinarias,['M28','4','1','M28']);
     assert.match(feature.properties.lineasHTML,/data-line-number="1".*data-line-number="4".*data-line-number="M28"/s);
 });
+
+test('explicit GTFS calendar date and absolute time; display civil clock through gaps/folds while legacy unchanged',()=>{
+ const rows=[
+  [{serviceDate:'20270328',llegada:'02:50:00',fechaHoraLlegada:'2027-03-28T01:50:00+01:00'},'01:50'],
+  [{serviceDate:'20270327',llegada:'27:00:00',fechaHoraLlegada:'2027-03-28T04:00:00+02:00'},'04:00'],
+  [{serviceDate:'20271031',llegada:'01:50:00',fechaHoraLlegada:'2027-10-31T02:50:00+02:00'},'02:50'],
+  [{serviceDate:'20271031',llegada:'02:10:00',fechaHoraLlegada:'2027-10-31T02:10:00+01:00'},'02:10'],
+  [{serviceDate:'20271030',llegada:'27:30:00',fechaHoraLlegada:'2027-10-31T02:30:00+01:00'},'02:30'],
+  // Standards-correct 47:30 on the preceding spring service date:
+  // 2027-03-27 local noon minus 12h = 2027-03-26T23:00Z,
+  // +47h30 = 2027-03-28T22:30Z = Mar29 00:30 CEST.
+  [{serviceDate:'20270327',llegada:'47:30:00',fechaHoraLlegada:'2027-03-29T00:30:00+02:00'},'00:30']
+ ];
+ for(const [row,expected] of rows){assert.equal(context.explicitScheduleServiceDate(row),row.serviceDate);assert.equal(context.scheduledClockLabel(row),expected);}
+ assert.equal(context.scheduledClockLabel({llegada:'24:10:00',fechaHoraLlegada:'2027-01-16T00:10:00+01:00'}),'0:10');
+ assert.equal(context.explicitScheduleServiceDate({llegada:'09:00:00'}),undefined);
+ for(const row of [{...rows[0][0],serviceDate:'20270230'},{...rows[0][0],serviceDate:20270328},
+  {...rows[0][0],fechaHoraLlegada:'2027-03-28T01:50:00'},{...rows[0][0],fechaHoraLlegada:'bad'}, {...rows[0][0],fechaHoraLlegada:'2027-02-30T01:50:00+01:00'}, {...rows[0][0],fechaHoraLlegada:'2027-03-28T24:00:00+01:00'}, {...rows[0][0],fechaHoraLlegada:'2027-03-28T01:50:00+14:30'}, {...rows[0][0],llegada:'2:60:00'}]){
+  assert.equal(context.explicitScheduleServiceDate(row),null);assert.equal(context.scheduledClockLabel(row),null);
+ }
+});

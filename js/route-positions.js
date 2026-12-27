@@ -19,7 +19,12 @@ function scheduledRoutePositionScope(row,tripId,route,receipt,favoriteId,now=Dat
     if (!hour) return null;
     const madrid=new Intl.DateTimeFormat('en-CA',{timeZone:'Europe/Madrid',year:'numeric',month:'2-digit',day:'2-digit'});
     const day=value=>{const parts=Object.fromEntries(madrid.formatToParts(new Date(value)).map(p=>[p.type,p.value]));return Date.UTC(+parts.year,+parts.month-1,+parts.day);};
-    if (day(receipt.scheduled)-Math.floor(Number(hour[1])/24)*86400000!==day(now)) return null;
+    const explicit=explicitScheduleServiceDate(row);
+    if (explicit===null) return null;
+    if (explicit!==undefined) {
+        const today=new Date(day(now)).toISOString().slice(0,10).replaceAll('-','');
+        if (explicit!==today) return null;
+    } else if (day(receipt.scheduled)-Math.floor(Number(hour[1])/24)*86400000!==day(now)) return null;
     return {routeId:cap.routeId,shapeId:row.shapeId,stopId:row.stopId,tripId,stopSequence:row.stopSequence,arrival:receipt.scheduled,favoriteId};
 }
 function scopedRouteVehicleMap(session) {

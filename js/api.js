@@ -657,6 +657,12 @@ async function displayScheduledBuses(stopNumber, date) {
                 if (busHorarios && Array.isArray(busHorarios.lineas)) {
                     busHorarios.lineas.forEach(bus => {
                         const horarios = Array.isArray(bus.horarios) ? bus.horarios : [];
+                        if (horarios.some(row => Object.prototype.hasOwnProperty.call(row,'serviceDate') &&
+                            (explicitScheduleServiceDate(row)!==cleanDate ||
+                            (Array.isArray(busHorarios.parada) && busHorarios.parada.some(stop=>stop?.datosFecha!==undefined && String(stop.datosFecha)!==cleanDate))))) {
+                            scheduleRequestFailed=true;
+                            return;
+                        }
                         if (horarios.length > 0) {
                             hasScheduledService = true;
                         }
@@ -806,16 +812,11 @@ async function displayScheduledBuses(stopNumber, date) {
         if (group.horarios.length === 0) {
             horariosElement.innerHTML += '<p class="hora">No hay horarios programados para esta fecha</p>';
         } else {
-            group.horarios.forEach(horario => {
-                // Eliminamos los segundos de la hora de llegada
-                let timeParts = horario.llegada.split(':');
-                // Si las horas son 24:00 o más, fix visual
-                if (timeParts[0] > 23) {
-                    timeParts[0] = timeParts[0] - 24;
-                }
-                let timeHHMM = `${timeParts[0]}:${timeParts[1]}`;
-                horariosElement.innerHTML += '<span class="hora">' + timeHHMM + '</span> ';
+            const clocks=group.horarios.map(scheduledClockLabel).filter(clock=>clock!==null);
+            clocks.forEach(clock => {
+                horariosElement.innerHTML += '<span class="hora">' + escapeRouteHtml(clock) + '</span> ';
             });
+            if (!clocks.length) horariosElement.innerHTML += '<p class="horarios-message horarios-error" role="status">No se han podido cargar los horarios para la fecha seleccionada. Inténtalo de nuevo.</p>';
         }
         horariosElement.innerHTML += '</div>';
     });
@@ -2936,6 +2937,21 @@ function addEventListeners(lineItem, scheduledData, lineNumber, stopNumber, rout
 function combineBusData(scheduledData, requestedCode = null, routeId = null, undatedPrimary = false) {
     if (requestedCode !== null) scheduledData = {lineas: selectRouteRows(scheduledData, requestedCode, routeId)};
     let combined = {};
+    const explicitDatesByLine = new Map(), ambiguousByLine = new Map();
+    for (const bus of scheduledData.lineas) {
+        const line=requestedCode ?? bus.linea;
+        if (!explicitDatesByLine.has(line)) explicitDatesByLine.set(line,new Map());
+        const dates=explicitDatesByLine.get(line);
+        for (const row of bus.horarios || []) {
+            if (!Object.prototype.hasOwnProperty.call(row,'serviceDate')) continue;
+            const date=explicitScheduleServiceDate(row);
+            const id=String(row.trip_id);
+            if (!dates.has(id)) dates.set(id,new Set());
+            dates.get(id).add(date);
+        }
+    }
+    for (const [line,dates] of explicitDatesByLine)
+        ambiguousByLine.set(line,new Set([...dates].filter(([,values])=>values.size>1 || values.has(null)).map(([id])=>id)));
 
     // Procesar los datos programados
     scheduledData.lineas.forEach(bus => {
@@ -2947,6 +2963,13 @@ function combineBusData(scheduledData, requestedCode = null, routeId = null, und
         // Procesar datos programados si existen
         if (bus.horarios && bus.horarios.length > 0) {
             bus.horarios.forEach(schedule => {
+                if (Object.prototype.hasOwnProperty.call(schedule,'serviceDate') && explicitScheduleServiceDate(schedule)===null) return;
+                const ambiguous=ambiguousByLine.get(linea)?.has(String(schedule.trip_id));
+                const previous=combined[linea][schedule.trip_id]?.scheduled;
+                if (ambiguous && previous) {
+                    const old=Date.parse(previous.fechaHoraLlegada), next=Date.parse(schedule.fechaHoraLlegada), now=Date.now();
+                    if (Number.isFinite(old) && (old>now ? next<=now || old<=next : next<=now && old>=next)) return;
+                }
                 if (!combined[linea][schedule.trip_id]) {
                     combined[linea][schedule.trip_id] = { scheduled: null, realTime: null };
                 }
@@ -2956,7 +2979,8 @@ function combineBusData(scheduledData, requestedCode = null, routeId = null, und
                     fechaHoraLlegada: schedule.fechaHoraLlegada,
                     tripId: schedule.trip_id ? schedule.trip_id.toString() : undefined,
                     destino: schedule.destino,
-                    ...(undatedPrimary && schedule.shapeId && schedule.stopId
+                    ...(Object.prototype.hasOwnProperty.call(schedule,'serviceDate') ? {serviceDate:schedule.serviceDate} : {}),
+                    ...(undatedPrimary && !ambiguous && schedule.shapeId && schedule.stopId
                         ? {shapeId:schedule.shapeId,stopId:schedule.stopId,stopSequence:schedule.stop_sequence}
                         : {})
                 };
@@ -2966,6 +2990,7 @@ function combineBusData(scheduledData, requestedCode = null, routeId = null, und
         // Procesar datos en tiempo real
         if (bus.realtime && bus.realtime.length > 0) {
             bus.realtime.forEach(realtime => {
+                if (ambiguousByLine.get(linea)?.has(String(realtime.trip_id))) return;
                 // Si no existe la entrada para este trip_id, crearla
                 if (!combined[linea][realtime.trip_id]) {
                     combined[linea][realtime.trip_id] = {
@@ -3074,12 +3099,15 @@ async function elegirBusMasCercano(buses, stopNumber, lineNumber, routeId = null
     const yesterdayDate = dateKey(hoy,-1);
     const serviceDateOf = bus => {
         const schedule = bus?.scheduled;
+        if (schedule && Object.prototype.hasOwnProperty.call(schedule,'serviceDate'))
+            return explicitScheduleServiceDate(schedule);
         const hour = /^(\d{1,3}):[0-5]\d:[0-5]\d$/.exec(schedule?.llegada || '');
         return hour ? dateKey(new Date(schedule.fechaHoraLlegada), -Math.floor(Number(hour[1])/24)) : null;
     };
     const primaryHasToday = Object.values(buses).some(bus => serviceDateOf(bus) === todayDate);
     let todayChecked = primaryHasToday;
     let yesterdayUnavailable = false;
+    let elapsedOvernightRows = null;
 
     // Función auxiliar para buscar el bus más cercano
     const buscarBusMasCercano = (buses, tripIdBusLlegado = null) => {
@@ -3087,6 +3115,8 @@ async function elegirBusMasCercano(buses, stopNumber, lineNumber, routeId = null
         let fechaHoraLlegadaMinima = Infinity;
 
         Object.entries(buses).forEach(([tripId, bus]) => {
+            if (bus.scheduled && Object.prototype.hasOwnProperty.call(bus.scheduled,'serviceDate') &&
+                serviceDateOf(bus)===null) return;
             // Verificar si el tripId actual es diferente del tripId del bus que ya llegó 
             // Ignora buses adelantados y no muestra hora programada cuando ya han llegado
             if (!tripIdBusLlegado || tripId !== tripIdBusLlegado) {
@@ -3162,6 +3192,10 @@ async function elegirBusMasCercano(buses, stopNumber, lineNumber, routeId = null
                 return serviceDateOf(bus) === yesterdayDate && dateKey(arrivalDate) === todayDate &&
                     Number(madridParts(arrivalDate).hour) < 5 && arrivalDate > hoy;
             }));
+            // The new explicit-service cohort is already verified/fetched;
+            // keep it for the next-arrivals panel even if today's bus wins.
+            if (Object.values(overnight).some(bus=>bus.scheduled && Object.prototype.hasOwnProperty.call(bus.scheduled,'serviceDate')))
+                elapsedOvernightRows=overnight;
             busMasCercanoHoy = chooseEarlier(busMasCercanoHoy,buscarBusMasCercano(overnight));
         } else yesterdayUnavailable = true;
         // Even a valid overnight candidate may be later than today's first
@@ -3209,7 +3243,8 @@ async function elegirBusMasCercano(buses, stopNumber, lineNumber, routeId = null
         route: busMasCercanoHoy.route,
         destination: busMasCercanoHoy.scheduled ? busMasCercanoHoy.scheduled.destino : '',
         scheduled: busMasCercanoHoy.scheduled,
-        realTime: busMasCercanoHoy.realTime
+        realTime: busMasCercanoHoy.realTime,
+        ...(elapsedOvernightRows ? {elapsedOvernightRows} : {})
     } : null;
 }
 
@@ -3240,12 +3275,15 @@ function knownNextBuses(busMasCercano, busesLinea, lineNumber, numBuses, identit
     const arrival = bus => Date.parse(bus?.realTime?.fechaHoraLlegada || bus?.scheduled?.fechaHoraLlegada);
     const first = arrival(busMasCercano);
     if (!Number.isFinite(first)) return [];
-    const candidates = new Map();
+    const candidates = new Map(), ambiguousDates = new Set();
     const collect = (rows, dated = false) => {
         for (const [id, source] of Object.entries(rows || {})) {
             // The expiry record and DOM must describe exactly the same trip.
             if (!source || busIdentity(id) !== id) continue;
             const exact = tripId => busIdentity(tripId) === id && String(tripId) === id;
+            const explicit=source.scheduled && Object.prototype.hasOwnProperty.call(source.scheduled,'serviceDate')
+                ? explicitScheduleServiceDate(source.scheduled) : undefined;
+            if (explicit===null) continue;
             const scheduled = exact(source.scheduled?.tripId) ? source.scheduled : null;
             const realTime = exact(source.realTime?.tripId) && !dated &&
                 nextRowRealtimeRemaining(received, source.realTime, now) ? source.realTime : null;
@@ -3256,7 +3294,20 @@ function knownNextBuses(busMasCercano, busesLinea, lineNumber, numBuses, identit
                 const previous = candidates.get(id);
                 // A dated static row must not replace an already valid realtime
                 // row for the same trip, nor appear a second time.
-                if (!previous?.realTime || bus.realTime) candidates.set(id, bus);
+                const previousDate=previous?.scheduled?.serviceDate;
+                if (previous && (explicit!==undefined || previousDate!==undefined) && explicit!==previousDate) {
+                    ambiguousDates.add(id);
+                    // Same display identity across different service days: keep the
+                    // earlier verified static row only; never choose an ambiguous RT.
+                    const a=previous.scheduled,b=scheduled;
+                    if (!a || !b) {candidates.delete(id);continue;}
+                    const chosen=Date.parse(a.fechaHoraLlegada)<=Date.parse(b.fechaHoraLlegada)?previous:bus;
+                    if (Date.parse(chosen.scheduled.fechaHoraLlegada)>first && Date.parse(chosen.scheduled.fechaHoraLlegada)>now)
+                        candidates.set(id,{...chosen,realTime:null});
+                    else candidates.delete(id);
+                } else if (ambiguousDates.has(id)) {
+                    if (scheduled && Date.parse(scheduled.fechaHoraLlegada)>first && Date.parse(scheduled.fechaHoraLlegada)>now && !previous) candidates.set(id,{...bus,realTime:null});
+                } else if (!previous?.realTime || bus.realTime) candidates.set(id, bus);
             }
         }
     };
@@ -3267,6 +3318,7 @@ function knownNextBuses(busMasCercano, busesLinea, lineNumber, numBuses, identit
         const isFutureDate = new Date(first).toDateString() !== new Date(now).toDateString();
         collect(combineBusData({lineas:[busMasCercano.route]}, lineNumber, identityId)[lineNumber], isFutureDate);
     }
+    collect(busMasCercano.elapsedOvernightRows, true);
     collect(additionalRows, true);
     return [...candidates.values()].sort((a,b) => arrival(a) - arrival(b)).slice(0, numBuses);
 }
@@ -3278,9 +3330,16 @@ async function getNextBuses(busMasCercano, busesLinea, stopNumber, lineNumber, n
         const date = new Date(busMasCercano.scheduled?.fechaHoraLlegada || first);
         const overnight = new Date().getHours() < 5 && date.getHours() < 5 &&
             date.toDateString() === new Date().toDateString();
-        const serviceDate = overnight ? getYesterdayDate() : getFormattedDate(date);
+        const explicit=busMasCercano.scheduled && Object.prototype.hasOwnProperty.call(busMasCercano.scheduled,'serviceDate')
+            ? explicitScheduleServiceDate(busMasCercano.scheduled) : undefined;
+        if (explicit===null) return candidates;
+        const serviceDate = explicit ?? (overnight ? getYesterdayDate() : getFormattedDate(date));
         const data = await fetchScheduledBuses(stopNumber, lineNumber, serviceDate, routeId, signal);
-        if (data && !signal?.aborted)
+        const wrongExplicitDate=data?.lineas?.some(row=>row.horarios?.some(schedule=>
+            Object.prototype.hasOwnProperty.call(schedule,'serviceDate') &&
+            (explicitScheduleServiceDate(schedule)!==serviceDate ||
+             (Array.isArray(data.parada) && data.parada.some(stop=>stop?.datosFecha!==undefined && String(stop.datosFecha)!==serviceDate)))));
+        if (data && !signal?.aborted && !wrongExplicitDate)
             candidates = knownNextBuses(busMasCercano, busesLinea, lineNumber, numBuses, identityId, received,
                 combineBusData(data, lineNumber, identityId)[lineNumber]);
     }
