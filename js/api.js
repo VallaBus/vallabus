@@ -667,13 +667,13 @@ async function displayScheduledBuses(stopNumber, date) {
                             hasScheduledService = true;
                         }
                         horarios.forEach(horario => {
-                            const key = JSON.stringify([routeIdOf(bus) || bus.linea, horario.destino]);
+                            const key = JSON.stringify([routeIdOf(bus) || bus.linea, horario.destino, horario.viaMunicipio || null]);
                             if (!groupedHorarios[key]) {
                                 groupedHorarios[key] = {
                                     linea: bus.linea,
                                     routeId: routeIdOf(bus),
                                     route: bus,
-                                    destino: horario.destino,
+                                    destino: horario.destino, viaMunicipio:horario.viaMunicipio,
                                     horarios: []
                                 };
                             }
@@ -681,8 +681,8 @@ async function displayScheduledBuses(stopNumber, date) {
                         });
 
                         // Si no hay horarios para esta línea, al menos se crea una entrada con un array vacío
-                        if (horarios.length === 0 && !groupedHorarios[JSON.stringify([routeIdOf(bus) || bus.linea, bus.destino])]) {
-                            groupedHorarios[JSON.stringify([routeIdOf(bus) || bus.linea, bus.destino])] = {
+                        if (horarios.length === 0 && !groupedHorarios[JSON.stringify([routeIdOf(bus) || bus.linea, bus.destino, null])]) {
+                            groupedHorarios[JSON.stringify([routeIdOf(bus) || bus.linea, bus.destino, null])] = {
                                 linea: bus.linea,
                                 routeId: routeIdOf(bus),
                                 route: bus,
@@ -701,13 +701,13 @@ async function displayScheduledBuses(stopNumber, date) {
             horariosBuses.lineas.forEach(bus => {
                 const horarios = Array.isArray(bus.horarios) ? bus.horarios : [];
                 horarios.forEach(horario => {
-                    const key = JSON.stringify([routeIdOf(bus) || bus.linea, horario.destino]);
+                    const key = JSON.stringify([routeIdOf(bus) || bus.linea, horario.destino, horario.viaMunicipio || null]);
                     if (!groupedHorarios[key]) {
                         groupedHorarios[key] = {
                             linea: bus.linea,
                             routeId: routeIdOf(bus),
                             route: bus,
-                            destino: horario.destino,
+                            destino: horario.destino, viaMunicipio:horario.viaMunicipio,
                             horarios: []
                         };
                     }
@@ -807,7 +807,7 @@ async function displayScheduledBuses(stopNumber, date) {
         horariosElement.innerHTML += `
             <div id="linea-schedule-group-${index}" class="linea-${escapeRouteHtml(String(group.linea).replace(/[^a-zA-Z0-9_-]/g, ''))}">
                 <h3 class="addLineButton" style="${routeIconColors(group.route)}" data-stop-number="${escapeRouteHtml(stopNumber)}" data-line-number="${escapeRouteHtml(group.linea)}" data-route-id="${escapeRouteHtml(group.routeId || '')}">${escapeRouteHtml(group.linea)}</h3>
-                <p class="destino">${escapeRouteHtml(group.destino)}</p>
+                <p class="destino">${escapeRouteHtml(scheduleDestinationLabel(group))}</p>
         `;
         if (group.horarios.length === 0) {
             horariosElement.innerHTML += '<p class="hora">No hay horarios programados para esta fecha</p>';
@@ -824,7 +824,7 @@ async function displayScheduledBuses(stopNumber, date) {
     // Agregar líneas sin horarios
     if (horariosBuses && horariosBuses.lineas) {
         horariosBuses.lineas.forEach(bus => {
-            if (!(bus.horarios || []).length && !groupedHorarios[JSON.stringify([routeIdOf(bus) || bus.linea, bus.destino])]) {
+            if (!(bus.horarios || []).length && !groupedHorarios[JSON.stringify([routeIdOf(bus) || bus.linea, bus.destino, null])]) {
                 horariosElement.innerHTML += `
                     <div class="linea-${bus.linea}">
                         <h3 class="addLineButton" data-stop-number="${stopNumber}" data-line-number="${escapeRouteHtml(bus.linea)}" data-route-id="${escapeRouteHtml(routeIdOf(bus) || '')}">${escapeRouteHtml(bus.linea)}</h3>
@@ -1952,7 +1952,7 @@ function expireNextPanelRows(card, now = Date.now()) {
         const details = document.createElement('div');
         const occupancy = document.createElement('span');
         occupancy.className = 'ocupacion'; occupancy.dataset.tripId = id;
-        details.append(occupancy, document.createTextNode(scheduled.destino || ''));
+        details.append(occupancy, document.createTextNode(scheduleDestinationLabel(scheduled)));
         span.append(hour, details);
         li.replaceChildren(span);
         row.bus = {...row.bus, realTime:null}; row.arrival = arrival;
@@ -2461,15 +2461,7 @@ async function fetchBusTime(stopNumber, lineNumber, lineItem, allAlerts, routeId
                 }
 
                 // Recuperamos el destino desde los datos del trip_id, buses con la misma línea pueden tener destinos diferentes.
-                let destino = "";
-                if (busMasCercano.scheduled && busMasCercano.scheduled.destino) {
-                    destino = busMasCercano.scheduled.destino;
-                }
-                // Cortamos destino a máximo 25 caracteres
-                if (destino.length > 28) {
-                    destino = destino.substring(0, 25) + "...";
-                }
-
+                const destino = escapeRouteHtml(scheduleDestinationLabel(busMasCercano.scheduled,true));
                 let horaLlegadaProgramada = new Date(busMasCercano.scheduled?.fechaHoraLlegada || horaLlegada).toLocaleString('es-ES', { hour: '2-digit', minute: '2-digit', hour12: false });
 
                 // Formato tiempo restante a mostrar
@@ -2979,6 +2971,7 @@ function combineBusData(scheduledData, requestedCode = null, routeId = null, und
                     fechaHoraLlegada: schedule.fechaHoraLlegada,
                     tripId: schedule.trip_id ? schedule.trip_id.toString() : undefined,
                     destino: schedule.destino,
+                    ...(schedule.viaMunicipio?{viaMunicipio:schedule.viaMunicipio}:{}),
                     ...(Object.prototype.hasOwnProperty.call(schedule,'serviceDate') ? {serviceDate:schedule.serviceDate} : {}),
                     ...(undatedPrimary && !ambiguous && schedule.shapeId && schedule.stopId
                         ? {shapeId:schedule.shapeId,stopId:schedule.stopId,stopSequence:schedule.stop_sequence}

@@ -107,6 +107,15 @@ function paintRoute(element, route) {
     }
 }
 
+// Display-only route hint. Keep original destination and exact grouping unchanged.
+function scheduleDestinationLabel(row, short = false) {
+    const destination = typeof row?.destino === 'string' ? row.destino : '';
+    const via = typeof row?.viaMunicipio === 'string' ? row.viaMunicipio.trim() : '';
+    const readable = s => s === s.toLocaleUpperCase('es')
+        ? s.toLocaleLowerCase('es').split(' ').map((word,i)=>i>0&&['de','del','la','las','el','los','y'].includes(word)?word:word.replace(/^\p{L}/u,c=>c.toLocaleUpperCase('es'))).join(' ') : s;
+    if (via && destination) return readable(via) + ' – ' + readable(destination);
+    return short && destination.length > 28 ? destination.substring(0,25)+'...' : destination;
+}
 function escapeRouteHtml(value) {
     return String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }

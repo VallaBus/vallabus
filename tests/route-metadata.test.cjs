@@ -131,3 +131,12 @@ test('explicit GTFS calendar date and absolute time; display civil clock through
   assert.equal(context.explicitScheduleServiceDate(row),null);assert.equal(context.scheduledClockLabel(row),null);
  }
 });
+
+test('circular hint is display-only, exact and absent from route without verified hint',()=>{
+    assert.equal(context.scheduleDestinationLabel({destino:'VALLADOLID',viaMunicipio:'Zaratán'},true),'Zaratán – Valladolid');
+    assert.equal(context.scheduleDestinationLabel({destino:'VALLADOLID',viaMunicipio:'Arroyo de la Encomienda'},true),'Arroyo de la Encomienda – Valladolid');
+    assert.equal(context.scheduleDestinationLabel({destino:'VALLADOLID',viaMunicipio:'ARROYO DE LA ENCOMIENDA'},true),'Arroyo de la Encomienda – Valladolid');
+    assert.equal(context.scheduleDestinationLabel({destino:'VALLADOLID'}),'VALLADOLID');
+    assert.equal(context.scheduleDestinationLabel({destino:'ZARATÁN'}),'ZARATÁN');
+    assert.equal(context.scheduleDestinationLabel(null),'');
+});

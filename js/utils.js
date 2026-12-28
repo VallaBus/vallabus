@@ -139,7 +139,7 @@ async function createInfoPanel(busesProximos, stopNumber, lineNumber, trackingBu
             }
 
             if (bus.scheduled && bus.scheduled.destino) {
-                destino = bus.scheduled.destino;
+                destino = escapeRouteHtml(scheduleDestinationLabel(bus.scheduled));
             }
 
             // Verificamos que horaLlegada no sea null o vacío
