@@ -4,18 +4,18 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Informes de calidad del servicio de AUVASA · VallaBus</title>
-  <meta name="description" content="Consulta la puntualidad estimada, los intervalos y la cobertura de datos del servicio de autobús de Valladolid.">
+  <meta name="description" content="Consulta la puntualidad estimada, los intervalos y la cobertura de datos del servicio de bus de Valladolid.">
   <meta name="keywords" content="AUVASA, Valladolid, transporte público, bus, VallaBus, puntualidad, frecuencias, informe, calidad servicio">
   <meta name="author" content="VallaBus">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://vallabus.com/informes/">
   <meta property="og:title" content="Informes de calidad del servicio de AUVASA · VallaBus">
-  <meta property="og:description" content="Puntualidad estimada, intervalos y cobertura de datos del servicio de autobús.">
+  <meta property="og:description" content="Puntualidad estimada, intervalos y cobertura de datos del servicio de bus.">
   <meta property="og:image" content="https://vallabus.com/informes/dic24/social-preview.png">
   <meta property="twitter:card" content="summary_large_image">
   <meta property="twitter:url" content="https://vallabus.com/informes/">
   <meta property="twitter:title" content="Informes de calidad del servicio de AUVASA · VallaBus">
-  <meta property="twitter:description" content="Puntualidad estimada, intervalos y cobertura de datos del servicio de autobús.">
+  <meta property="twitter:description" content="Puntualidad estimada, intervalos y cobertura de datos del servicio de bus.">
   <meta property="twitter:image" content="https://vallabus.com/informes/dic24/social-preview.png">
   <link rel="icon" type="image/png" href="../favicon.png">
   <link rel="apple-touch-icon" href="../favicon.png">
@@ -29,21 +29,20 @@
   </header>
   <main>
     <section class="intro" aria-labelledby="page-title">
-      <p class="eyebrow">Transporte público · Valladolid</p>
+      <p class="eyebrow">AUVASA · Valladolid</p>
       <h1 id="page-title">¿Cómo funciona el bus?</h1>
-      <p class="dek">La puntualidad y la frecuencia estimadas del servicio de AUVASA en Valladolid.</p>
       <div class="period-control">
         <label for="period-select">Periodo</label>
         <select id="period-select" disabled><option>Aún no hay periodos</option></select>
         <span id="fixture-label" hidden>Datos simulados · prueba local</span>
       </div>
-      <p id="report-status" role="status" aria-live="polite">Cargando informes verificados…</p>
-      <p class="note">Fuente: <a href="https://www.auvasa.es/empresa/datos-abiertos/">AUVASA</a> · datos abiertos.</p>
+      <p id="report-status" role="status" aria-live="polite">Cargando informe…</p>
+      <a class="jump-line" href="#line-title">Consulta tu línea ↓</a>
       <button id="retry" type="button" hidden>Volver a intentar</button>
     </section>
     <section class="metric-section" aria-labelledby="punctuality-title">
-      <h2 class="eyebrow" id="punctuality-title">Puntualidad estimada</h2>
-      <h3 id="punctual-headline">Aún no hay datos verificados</h3>
+      <h2 class="eyebrow" id="punctuality-title">¿Llegan a tiempo?</h2>
+      <h3 id="punctual-headline">Sin datos</h3>
       <div id="punctual-chart" class="chart" hidden>
         <div class="chart-values" aria-label="Distribución de puntualidad">
           <div class="on-time"><strong id="on-time-value"></strong><span>A tiempo</span></div>
@@ -52,22 +51,30 @@
         </div>
         <div class="segmented-bar" aria-hidden="true"><div id="on-time-bar" class="on-time"></div><div id="early-bar" class="early"></div><div id="late-bar" class="late"></div></div>
       </div>
-      <p id="punctual-detail" class="note">Mostraremos las estimaciones cuando tengamos suficientes datos.</p>
+      <p id="punctual-detail" class="note"></p>
       <p id="coverage-note" class="coverage" hidden></p>
+      <p id="punctual-sample-status" class="sample-status" hidden></p>
     </section>
     <section class="metric-section frequency" aria-labelledby="frequency-title">
-      <h2 class="eyebrow" id="frequency-title">Frecuencia</h2>
-      <h3 id="frequency-headline">Aún no hay datos verificados</h3>
+      <h2 class="eyebrow" id="frequency-title">¿Pasan con la frecuencia prevista?</h2>
+      <h3 id="frequency-headline">Sin datos</h3>
       <div id="frequency-chart" class="frequency-chart" hidden>
-        <div class="interval-label"><span>Dentro del margen</span><span>Más largos de lo previsto</span></div>
+        <div class="interval-label"><span>No más largos</span><span>Más largos de lo previsto</span></div>
         <div class="interval-bar" aria-hidden="true"><div id="interval-ok"></div><div id="interval-long"></div></div>
       </div>
-      <p id="frequency-detail" class="note">Comparamos intervalos estimados entre pasos consecutivos del mismo recorrido y parada.</p>
+      <p id="frequency-detail" class="note"></p>
+      <p id="frequency-sample-status" class="sample-status" hidden></p>
       <a href="#methodology" id="method-link">Cómo se calcula</a>
+    </section>
+    <section class="metric-section occupancy" id="occupancy-section" aria-labelledby="occupancy-title" hidden>
+      <h2 class="eyebrow" id="occupancy-title">¿Cómo de llenos van?</h2>
+      <h3 id="occupancy-headline">Sin datos de ocupación</h3>
+      <ul id="occupancy-chart" class="occupancy-chart" aria-label="Distribución de ocupación" hidden></ul>
+      <p id="occupancy-detail" class="note"></p>
     </section>
     <section class="line-section" aria-labelledby="line-title">
       <h2 id="line-title">Consulta tu línea</h2>
-      <label class="sr-only" for="line-select">Línea de autobús</label>
+      <label class="sr-only" for="line-select">Línea de bus</label>
       <select class="line-select" id="line-select" disabled><option>Aún no hay líneas verificadas</option></select>
       <div class="direction-control" id="direction-control" hidden>
         <label for="direction-select">Sentido</label>
@@ -76,11 +83,18 @@
       <div class="line-metrics">
         <div><p class="metric-label">Puntualidad estimada</p><strong id="line-punctual">Sin datos</strong><p id="line-punctual-detail" class="note"></p></div>
         <div><p class="metric-label">Intervalos más largos</p><strong id="line-frequency">Sin datos</strong><p id="line-frequency-detail" class="note"></p></div>
+        <div id="line-occupancy-card" hidden><p class="metric-label">Lecturas con asientos</p><strong id="line-occupancy">Sin datos</strong><p id="line-occupancy-detail" class="note"></p></div>
       </div>
     </section>
+    <details class="sample-distribution" id="sample-distribution" hidden>
+      <summary>Muestra por franja horaria</summary>
+      <table class="sample-table">
+        <thead><tr><th scope="col">Hora</th><th scope="col">Horario</th><th scope="col">Intervalos</th><th scope="col">Ocupación</th></tr></thead>
+        <tbody id="sample-bands"></tbody>
+      </table>
+    </details>
     <section class="archive-section" aria-labelledby="archive-title">
       <h2 id="archive-title">Informes anteriores</h2>
-      <p class="note">Consulta el archivo histórico de VallaBus. Los informes anteriores conservan su metodología original.</p>
       <ul class="archive-list">
         <li><a href="/informes/may25/">Mayo 2025</a></li><li><a href="/informes/abr25/">Abril 2025</a></li>
         <li><a href="/informes/mar25/">Marzo 2025</a></li><li><a href="/informes/feb25/">Febrero 2025</a></li>
@@ -90,10 +104,11 @@
     </section>
     <details id="methodology" class="methodology">
       <summary>Cómo se calcula</summary>
-      <p>Usamos los horarios programados y las estimaciones directas de llegada que publica AUVASA en sus <a href="https://www.auvasa.es/datos-abiertos/">datos abiertos</a>. Una estimación no confirma que el autobús haya pasado. Cada dato representa un paso por una parada, no un autobús distinto.</p>
+      <p>Los informes anteriores conservan su metodología original.</p>
+      <p>Usamos los horarios programados y las estimaciones directas de llegada que publica AUVASA en sus <a href="https://www.auvasa.es/datos-abiertos/">datos abiertos</a>. Una estimación no confirma que el autobús haya pasado. Cada dato representa un paso por una parada, no un bus distinto.</p>
       <p>Consideramos puntual una estimación con un máximo de dos minutos de diferencia respecto del horario previsto, recibida hasta dos minutos antes de esa estimación. Indicamos aparte adelantos y retrasos superiores a dos minutos, incluidos los retrasos de cinco y diez minutos o más.</p>
       <p>Comparamos los intervalos entre dos pasos consecutivamente programados del mismo recorrido, sentido y parada, cuando ambos tienen estimación válida. Un intervalo es más largo si supera en más de un 20 % el programado. No representa el tiempo real de espera ni la combinación de distintos recorridos que pasan por la misma parada.</p>
-      <p>Mostramos porcentajes cuando el periodo está completo, hay al menos 30 observaciones o pares elegibles y la cobertura es del 80 % o superior. Las estimaciones ausentes no significan que el autobús no haya circulado. Las cifras no son directamente comparables con los indicadores de explotación del Ayuntamiento.</p>
+      <p>Desde el 1 de enero mostramos porcentajes de la muestra de periodos completos con al menos 30 estimaciones o pares válidos. Por debajo del 80 % de cobertura no concluimos sobre todo el servicio. La ocupación describe al menos 30 lecturas conocidas asociadas a estimaciones válidas, sin repetir un mismo viaje y recepción. No mide buses distintos ni capacidad. Las estimaciones ausentes no significan que el bus no haya circulado. Las cifras no son directamente comparables con los indicadores de explotación del Ayuntamiento.</p>
     </details>
   </main>
   <footer>

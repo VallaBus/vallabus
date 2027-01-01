@@ -60,3 +60,37 @@ footer p{margin:10px 0}
 .sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
 @media(min-width:650px){body{padding-top:32px}.intro{padding-top:34px}.metric-section,.line-section,.archive-section{padding-top:30px;padding-bottom:34px}.line-metrics{gap:28px}.line-metrics>div+div{padding-left:28px}}
 @media(max-width:350px){.line-metrics{gap:10px}.line-metrics>div+div{padding-left:10px}.archive-list{grid-template-columns:1fr}.masthead{font-size:16px}}
+
+/* Editorial report: compact summary, three reader questions, secondary detail. */
+.jump-line{display:inline-block;font-size:.84em;margin-top:12px;padding:8px 0}
+.intro{padding-bottom:18px}
+.metric-section .eyebrow{text-transform:none;letter-spacing:0;font-size:1.04em;margin-bottom:8px}
+.metric-section h3{line-height:1.13}
+.sample-status{color:var(--ink);font-size:.84em;line-height:1.4;margin:12px 0 0;padding:8px 11px;background:var(--soft);border-left:3px solid var(--rule)}
+.sample-status:empty{display:none}
+.occupancy-chart{list-style:none;padding:0;margin:13px 0 0;display:grid;gap:8px}
+.occupancy-chart li{display:flex;align-items:baseline;justify-content:space-between;gap:12px;padding:7px 0;border-bottom:1px solid var(--line);font-size:.88em}
+.occupancy-chart li strong{font:700 clamp(20px,4vw,27px)/1.15 Georgia,serif;color:var(--green);white-space:nowrap}
+.occupancy-chart li span{min-width:0}
+.line-metrics{grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}
+.line-metrics>div+div{padding-left:12px}
+.line-metrics strong{font-size:clamp(23px,4vw,37px)}
+.sample-distribution{border-top:2px solid var(--rule);padding:16px 0}
+.sample-distribution summary{font-weight:700;color:var(--green);cursor:pointer;padding:7px 0}
+.sample-table{margin-top:13px;border-collapse:collapse;width:100%;table-layout:fixed;font-size:.76em;line-height:1.35}
+.sample-table th,.sample-table td{text-align:left;vertical-align:top;padding:9px 5px;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+.sample-table th:first-child{width:24%}
+.sample-table th{color:var(--green)}
+@media(max-width:520px){.line-metrics{grid-template-columns:1fr;gap:0}.line-metrics>div+div{padding:10px 0 0;border-left:none;border-top:1px solid var(--line);margin-top:10px}.line-metrics>div{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);align-items:baseline;gap:4px 12px}.line-metrics>div strong{text-align:right}.line-metrics>div .note{grid-column:1/-1;margin-top:0}.metric-section h3{font-size:clamp(25px,6.6vw,33px)}.metric-section{padding:18px 0 21px}.segmented-bar{height:30px}.chart-values{margin:8px 0}.chart-values strong{font-size:28px}.chart-values span{font-size:12px}}
+.intro h1{margin-bottom:18px}
+.intro .period-control{margin:0}
+.note:empty{display:none}
+#method-link{display:none}
+.coverage{background:transparent;border:0;padding:0;color:var(--muted);font-size:.77em;line-height:1.35;margin:8px 0 0}
+.sample-status{background:transparent;border:0;padding:0;color:var(--muted);font-size:.77em;line-height:1.35;margin:6px 0 0}
+.occupancy-chart li{position:relative;padding:5px 0 11px;border:0}
+.occupancy-chart li::after{content:"";position:absolute;bottom:2px;left:0;right:0;height:5px;border-radius:2px;background:linear-gradient(to right,var(--occupancy-color,var(--teal)) 0 var(--share,0%),var(--line) var(--share,0%) 100%)}
+.occupancy-chart li:nth-child(2){--occupancy-color:var(--gold)}
+.occupancy-chart li:nth-child(n+3){--occupancy-color:var(--coral)}
+@media(max-width:350px){h1{font-size:35px}.sample-table th:first-child{width:20%}.sample-table th,.sample-table td{padding-left:4px;padding-right:4px}}
+@media(min-width:521px){.line-metrics:has(#line-occupancy-card[hidden]){grid-template-columns:repeat(2,minmax(0,1fr))}}
