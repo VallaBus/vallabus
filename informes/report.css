@@ -115,3 +115,5 @@ footer p{margin:10px 0}
 .occupancy-chart li strong{grid-area:value;font:700 clamp(15px,3.8vw,22px)/1.2 Georgia,serif;color:var(--ink)}
 @media(max-width:350px){.occupancy-chart{gap:7px 9px}.occupancy-chart li{gap:4px;grid-template-columns:8px minmax(0,1fr) auto}.occupancy-chart li::before{width:8px;height:8px}}
 .occupancy-chart li span{font-size:clamp(12px,2.5vw,16px)}
+/* Keep the shorter editorial heading on one line at mobile sizes. */
+@media(max-width:430px){h1{font-size:clamp(32px,10.1vw,40px)}}

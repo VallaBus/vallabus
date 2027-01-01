@@ -19,8 +19,8 @@
   <meta property="twitter:image" content="https://vallabus.com/informes/dic24/social-preview.png">
   <link rel="icon" type="image/png" href="../favicon.png">
   <link rel="apple-touch-icon" href="../favicon.png">
-  <link rel="stylesheet" href="report.css?v=20270101b">
-  <script defer src="report.js?v=20270101b"></script>
+  <link rel="stylesheet" href="report.css?v=20270101c">
+  <script defer src="report.js?v=20270101c"></script>
 </head>
 <body>
   <header class="masthead">
@@ -30,7 +30,7 @@
   <main>
     <section class="intro" aria-labelledby="page-title">
       <p class="eyebrow">AUVASA · Valladolid</p>
-      <h1 id="page-title">¿Cómo funciona el bus?</h1>
+      <h1 id="page-title">¿Cómo va el bus?</h1>
       <div class="period-control">
         <label for="period-select">Periodo</label>
         <select id="period-select" disabled><option>Aún no hay periodos</option></select>
@@ -66,7 +66,7 @@
       <h2 class="eyebrow" id="frequency-title">¿Pasan con la frecuencia prevista?</h2>
       <h3 class="metric-headline" id="frequency-headline">Sin datos</h3>
       <div id="frequency-chart" class="frequency-chart" hidden>
-        <div class="interval-label"><span>No más largos</span><span>Más largos de lo previsto</span></div>
+        <div class="interval-label"><span>Resto</span><span>Demasiado largos</span></div>
         <div class="interval-bar" aria-hidden="true"><div id="interval-ok"></div><div id="interval-long"></div></div>
       </div>
       <p id="frequency-detail" class="note"></p>
@@ -99,7 +99,7 @@
     <details id="methodology" class="methodology">
       <summary>Cómo se calcula</summary>
       <p>Los informes anteriores conservan su metodología original.</p>
-      <p>Usamos los horarios programados y las estimaciones directas de llegada que publica AUVASA en sus <a href="https://www.auvasa.es/datos-abiertos/">datos abiertos</a>. Una estimación no confirma que el autobús haya pasado. Cada dato representa un paso por una parada, no un bus distinto.</p>
+      <p>Usamos los horarios programados y las estimaciones directas de llegada que publica AUVASA en sus <a href="https://www.auvasa.es/datos-abiertos/">datos abiertos</a>. Una estimación no confirma que el bus haya pasado. Cada dato representa un paso por una parada, no un bus distinto.</p>
       <p>Consideramos puntual una estimación con un máximo de dos minutos de diferencia respecto del horario previsto, recibida hasta dos minutos antes de esa estimación. Indicamos aparte adelantos y retrasos superiores a dos minutos, incluidos los retrasos de cinco y diez minutos o más.</p>
       <p>Comparamos los intervalos entre dos pasos consecutivamente programados del mismo recorrido, sentido y parada, cuando ambos tienen estimación válida. Un intervalo es más largo si supera en más de un 20 % el programado. No representa el tiempo real de espera ni la combinación de distintos recorridos que pasan por la misma parada.</p>
       <p>Desde el 1 de enero mostramos porcentajes de la muestra de periodos completos con al menos 30 estimaciones o pares válidos. Por debajo del 80 % de cobertura no concluimos sobre todo el servicio. La ocupación describe al menos 30 lecturas conocidas asociadas a estimaciones válidas, sin repetir un mismo viaje y recepción. No mide buses distintos ni capacidad. Las estimaciones ausentes no significan que el bus no haya circulado. Las cifras no son directamente comparables con los indicadores de explotación del Ayuntamiento.</p>
