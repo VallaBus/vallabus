@@ -94,3 +94,24 @@ footer p{margin:10px 0}
 .occupancy-chart li:nth-child(n+3){--occupancy-color:var(--coral)}
 @media(max-width:350px){h1{font-size:35px}.sample-table th:first-child{width:20%}.sample-table th,.sample-table td{padding-left:4px;padding-right:4px}}
 @media(min-width:521px){.line-metrics:has(#line-occupancy-card[hidden]){grid-template-columns:repeat(2,minmax(0,1fr))}}
+
+/* One chart set for the selected scope. */
+.report-scope{margin-top:12px}
+.report-scope .line-select{font-size:clamp(16px,2.4vw,20px)}
+.report-scope .direction-control select{min-width:0;max-width:100%}
+.occupancy-bar{margin-top:12px;height:clamp(24px,6vw,42px)}
+.occupancy-bar .occupancy-0{background:var(--teal)}
+.occupancy-bar .occupancy-1{background:repeating-linear-gradient(130deg,var(--gold-light) 0,var(--gold-light) 5px,var(--paper) 5px,var(--paper) 8px)}
+.occupancy-bar .occupancy-2{background:var(--coral)}
+.occupancy-bar .occupancy-3{background:repeating-linear-gradient(130deg,#783224 0,#783224 5px,#deaaa0 5px,#deaaa0 8px)}
+.occupancy-chart{grid-template-columns:repeat(2,minmax(0,1fr));gap:7px 12px;margin:10px 0 0}
+.occupancy-chart li{display:grid;grid-template-columns:10px minmax(0,1fr) auto;grid-template-areas:"key label value";align-items:center;gap:6px;padding:3px 0;border:0;min-width:0}
+.occupancy-chart li::before{content:"";grid-area:key;width:10px;height:10px;border-radius:1px;background:var(--teal)}
+.occupancy-chart li::after{display:none}
+.occupancy-chart li.occupancy-1::before{background:repeating-linear-gradient(130deg,var(--gold-light) 0,var(--gold-light) 3px,var(--paper) 3px,var(--paper) 5px);border:1px solid var(--gold)}
+.occupancy-chart li.occupancy-2::before{background:var(--coral)}
+.occupancy-chart li.occupancy-3::before{background:repeating-linear-gradient(130deg,#783224 0,#783224 4px,#deaaa0 4px,#deaaa0 6px)}
+.occupancy-chart li span{grid-area:label;font-size:.81em;line-height:1.2}
+.occupancy-chart li strong{grid-area:value;font:700 clamp(15px,3.8vw,22px)/1.2 Georgia,serif;color:var(--ink)}
+@media(max-width:350px){.occupancy-chart{gap:7px 9px}.occupancy-chart li{gap:4px;grid-template-columns:8px minmax(0,1fr) auto}.occupancy-chart li::before{width:8px;height:8px}}
+.occupancy-chart li span{font-size:clamp(12px,2.5vw,16px)}

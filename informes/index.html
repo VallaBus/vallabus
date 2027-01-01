@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="es">
+<html lang="es" data-report-layout="scoped">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -19,8 +19,8 @@
   <meta property="twitter:image" content="https://vallabus.com/informes/dic24/social-preview.png">
   <link rel="icon" type="image/png" href="../favicon.png">
   <link rel="apple-touch-icon" href="../favicon.png">
-  <link rel="stylesheet" href="report.css">
-  <script defer src="report.js"></script>
+  <link rel="stylesheet" href="report.css?v=20270101b">
+  <script defer src="report.js?v=20270101b"></script>
 </head>
 <body>
   <header class="masthead">
@@ -37,12 +37,19 @@
         <span id="fixture-label" hidden>Datos simulados · prueba local</span>
       </div>
       <p id="report-status" role="status" aria-live="polite">Cargando informe…</p>
-      <a class="jump-line" href="#line-title">Consulta tu línea ↓</a>
+      <div class="report-scope">
+        <label class="sr-only" id="line-title" for="line-select">Línea de bus</label>
+        <select class="line-select" id="line-select" disabled><option>Todas las líneas</option></select>
+        <div class="direction-control" id="direction-control" hidden>
+          <label for="direction-select">Sentido</label>
+          <select id="direction-select"></select>
+        </div>
+      </div>
       <button id="retry" type="button" hidden>Volver a intentar</button>
     </section>
     <section class="metric-section" aria-labelledby="punctuality-title">
       <h2 class="eyebrow" id="punctuality-title">¿Llegan a tiempo?</h2>
-      <h3 id="punctual-headline">Sin datos</h3>
+      <h3 class="metric-headline" id="punctual-headline">Sin datos</h3>
       <div id="punctual-chart" class="chart" hidden>
         <div class="chart-values" aria-label="Distribución de puntualidad">
           <div class="on-time"><strong id="on-time-value"></strong><span>A tiempo</span></div>
@@ -57,7 +64,7 @@
     </section>
     <section class="metric-section frequency" aria-labelledby="frequency-title">
       <h2 class="eyebrow" id="frequency-title">¿Pasan con la frecuencia prevista?</h2>
-      <h3 id="frequency-headline">Sin datos</h3>
+      <h3 class="metric-headline" id="frequency-headline">Sin datos</h3>
       <div id="frequency-chart" class="frequency-chart" hidden>
         <div class="interval-label"><span>No más largos</span><span>Más largos de lo previsto</span></div>
         <div class="interval-bar" aria-hidden="true"><div id="interval-ok"></div><div id="interval-long"></div></div>
@@ -68,23 +75,10 @@
     </section>
     <section class="metric-section occupancy" id="occupancy-section" aria-labelledby="occupancy-title" hidden>
       <h2 class="eyebrow" id="occupancy-title">¿Cómo de llenos van?</h2>
-      <h3 id="occupancy-headline">Sin datos de ocupación</h3>
+      <h3 class="metric-headline" id="occupancy-headline">Sin datos de ocupación</h3>
+      <div id="occupancy-bar" class="segmented-bar occupancy-bar" aria-hidden="true" hidden></div>
       <ul id="occupancy-chart" class="occupancy-chart" aria-label="Distribución de ocupación" hidden></ul>
       <p id="occupancy-detail" class="note"></p>
-    </section>
-    <section class="line-section" aria-labelledby="line-title">
-      <h2 id="line-title">Consulta tu línea</h2>
-      <label class="sr-only" for="line-select">Línea de bus</label>
-      <select class="line-select" id="line-select" disabled><option>Aún no hay líneas verificadas</option></select>
-      <div class="direction-control" id="direction-control" hidden>
-        <label for="direction-select">Sentido</label>
-        <select id="direction-select"></select>
-      </div>
-      <div class="line-metrics">
-        <div><p class="metric-label">Puntualidad estimada</p><strong id="line-punctual">Sin datos</strong><p id="line-punctual-detail" class="note"></p></div>
-        <div><p class="metric-label">Intervalos más largos</p><strong id="line-frequency">Sin datos</strong><p id="line-frequency-detail" class="note"></p></div>
-        <div id="line-occupancy-card" hidden><p class="metric-label">Lecturas con asientos</p><strong id="line-occupancy">Sin datos</strong><p id="line-occupancy-detail" class="note"></p></div>
-      </div>
     </section>
     <details class="sample-distribution" id="sample-distribution" hidden>
       <summary>Muestra por franja horaria</summary>
