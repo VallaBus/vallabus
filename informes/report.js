@@ -100,15 +100,22 @@
     return fmt(p.start)+' – '+fmt(p.end);
   }
   function shortRange(p){
-    const format=new Intl.DateTimeFormat('es-ES',{timeZone:'UTC',day:'numeric',month:'short'}),cross=p.start.slice(0,4)!==p.end.slice(0,4);
-    const short=d=>format.format(parseDate(d)).replace(/\./g,'')+(cross?' '+d.slice(2,4):'');
+    const format=new Intl.DateTimeFormat('es-ES',{timeZone:'UTC',day:'numeric',month:'short'}),showYear=p.start.slice(0,4)!==activeAsOf().slice(0,4)||p.start.slice(0,4)!==p.end.slice(0,4);
+    const short=d=>format.format(parseDate(d)).replace(/\./g,'')+(showYear?' '+d.slice(2,4):'');
     return p.start===p.end?short(p.start):short(p.start)+'–'+short(p.end);
   }
   function describeRange(p){
     const dates=p.availableDays;
-    const message=count(p.completeDays)+' de '+count(p.expectedDays)+(p.expectedDays===1?' día':' días')+' con datos';
-    const bounds=dates.length?'; '+(dates.length===1?'datos: ':'datos entre ')+rangeLabel({start:dates[0],end:dates[dates.length-1]}):'';
-    const el=$('period-range');text('period-range',message);el.title=rangeLabel(p)+' · '+message+bounds;
+    const days=count(p.completeDays)+' de '+count(p.expectedDays)+(p.expectedDays===1?' día':' días');
+    let message=days+' con datos';
+    if(dates.length){
+      const start=dates[0],end=dates[dates.length-1],actual=shortRange({start,end});
+      const contiguous=(parseDate(end)-parseDate(start))/86400000+1===dates.length;
+      const label=dates.length===1?'Datos del '+actual:contiguous?'Datos: '+actual:'Datos entre '+actual.replace('–',' y ');
+      message=label+(p.expectedDays>1?' · '+days:'');
+    }
+    const bounds=dates.length?'; '+(dates.length===1?'datos del ':'datos entre ')+rangeLabel({start:dates[0],end:dates[dates.length-1]}):'';
+    const el=$('period-range');text('period-range',message);el.title='Periodo solicitado: '+rangeLabel(p)+' · '+days+' con datos'+bounds;
     el.setAttribute('aria-label',el.title);
   }
   function clearRange(){
@@ -118,7 +125,7 @@
   function populateWindows(){
     if(!temporal)return;
     const control=$('window-select'),prior=control.value,asOf=activeAsOf();
-    const opts=[...WINDOW_KINDS].map(k=>{const p=expectedRange(k,asOf),o=new Option((k==='last6months'?'6 meses':k==='lastYear'?'1 año':WINDOW_LABELS[k])+' · '+shortRange(p),k);o.title=WINDOW_LABELS[k]+' · '+rangeLabel(p);return o;});
+    const opts=[...WINDOW_KINDS].map(k=>{const p=expectedRange(k,asOf),o=new Option(k==='last6months'?'6 meses':k==='lastYear'?'1 año':WINDOW_LABELS[k],k);o.title=WINDOW_LABELS[k]+' · '+rangeLabel(p);return o;});
     opts.push(new Option('Un día…','daily'));
     if(customReady&&$('custom-control'))opts.push(new Option('Rango personalizado…','custom'));
     control.replaceChildren(...opts);control.value=opts.some(o=>o.value===prior)?prior:'last7';
