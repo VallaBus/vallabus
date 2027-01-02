@@ -154,3 +154,11 @@ footer p{margin:10px 0}
 .report-scope:has(.direction-control:not([hidden])) select{padding-left:9px;padding-right:18px}
 @media(max-width:350px){.frequency .metric-headline{font-size:clamp(21px,6.7vw,24px)}}
 @media(max-width:350px){.report-scope:has(.direction-control:not([hidden])){grid-template-columns:minmax(0,.8fr) minmax(0,1.2fr)}}
+
+/* Meaning first; sample counts are in the expandable methodology. */
+.metric-explanation{font-size:.84em;line-height:1.35}
+#metric-coverage{padding:10px 0 0;border-top:1px solid var(--line);margin-top:12px}
+#metric-coverage p{margin:8px 0}
+.methodology .sample-distribution{border-top:1px solid var(--line);padding:10px 0}
+@media(max-width:520px){.metric-section .metric-headline{font-size:clamp(22px,6.1vw,30px)}}
+.metric-section .metric-headline{text-wrap:balance}
