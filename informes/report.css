@@ -141,3 +141,16 @@ footer p{margin:10px 0}
 #custom-error:empty{display:none}
 
 @media(max-width:350px){#window-select{font-size:15px;padding-left:9px;padding-right:26px}}
+
+/* Keep both scope choices visible on one row whenever a direction exists. */
+.report-scope{display:grid;grid-template-columns:minmax(0,1fr);gap:8px;align-items:center}
+.report-scope:has(.direction-control:not([hidden])){grid-template-columns:minmax(0,.8fr) minmax(0,1.2fr)}
+.report-scope .direction-control{display:block;margin:0;min-width:0}
+.report-scope .direction-control select{width:100%;font-size:clamp(14px,2.4vw,20px)}
+.report-scope:has(.direction-control:not([hidden])) .line-select{font-size:clamp(14px,2.4vw,20px)}
+.prediction-note{font-size:.77em;color:var(--muted);line-height:1.35;margin:8px 0 0}
+#sample-distribution .sample-table th:first-child{width:25%}
+.report-scope:has(.direction-control:not([hidden])){grid-template-columns:minmax(0,.9fr) minmax(0,1.1fr)}
+.report-scope:has(.direction-control:not([hidden])) select{padding-left:9px;padding-right:18px}
+@media(max-width:350px){.frequency .metric-headline{font-size:clamp(21px,6.7vw,24px)}}
+@media(max-width:350px){.report-scope:has(.direction-control:not([hidden])){grid-template-columns:minmax(0,.8fr) minmax(0,1.2fr)}}

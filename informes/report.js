@@ -26,6 +26,7 @@
   const show = (id, yes) => { if ($(id)) $(id).hidden = !yes; };
   const scoped = Boolean($('occupancy-bar'));
   const temporal = Boolean($('window-select'));
+  const citizen = Boolean($('prediction-note'));
   const int = n => Number.isSafeInteger(n) && n >= 0;
   const ratio = n => typeof n === 'number' && Number.isFinite(n) && n >= 0 && n <= 1;
   const str = (v, max = 300) => typeof v === 'string' && v.length > 0 && v.length <= max;
@@ -283,7 +284,7 @@
     finally{clearTimeout(timeout);if(token===epoch)$('custom-apply').disabled=false;}
   }
   function clear(status) {
-    current=null;show('fixture-label',false);$('report-status').classList.remove('sr-only');text('report-status',status);
+    current=null;show('prediction-note',false);show('fixture-label',false);$('report-status').classList.remove('sr-only');text('report-status',status);
     text('punctual-headline','Sin datos');show('punctual-chart',false);show('coverage-note',false);
     text('punctual-detail','');
     text('frequency-headline','Sin datos');show('frequency-chart',false);
@@ -328,17 +329,18 @@
     }
   }
   function renderOccupancy(o){
-    const sample=occupancySample(o);show('occupancy-chart',Boolean(sample));show('occupancy-bar',Boolean(sample));
-    if(!sample){text('occupancy-headline',o.knownReceiptSamples?'Pocas lecturas':'Sin datos');text('occupancy-detail',count(o.knownReceiptSamples)+' de '+count(o.eligibleReceiptSamples)+' lecturas con datos.');$('occupancy-chart').replaceChildren();$('occupancy-bar')?.replaceChildren();return}
-    text('occupancy-headline',sharePercent(sample.groups[0].n,sample.known)+' de lecturas con asientos libres');
-    occupancyChart($('occupancy-chart'),sample);
-    text('occupancy-detail',count(sample.known)+' de '+count(sample.eligible)+' lecturas con datos.');
+    // v1 occupancy describes selected receipts near stops, not whole journeys;
+    // do not display a categorical percentage as service-level occupancy.
+    show('occupancy-chart',false);show('occupancy-bar',false);
+    $('occupancy-chart').replaceChildren();$('occupancy-bar')?.replaceChildren();
+    text('occupancy-headline','Datos insuficientes');
+    text('occupancy-detail','No cubren todo el recorrido.');
   }
   function renderDistribution(a){
     const tbody=$('sample-bands');tbody.replaceChildren();
     for(const b of [...a.groups.timeBands].sort((a,b)=>BANDS.indexOf(a.band)-BANDS.indexOf(b.band))){
       const tr=document.createElement('tr');
-      for(const [i,v] of [b.band,baseCount(b.punctuality.eligible,b.quality.scheduled),baseCount(b.headway.usablePairs,b.headway.plannedPairs),baseCount(b.occupancy.knownReceiptSamples,b.occupancy.eligibleReceiptSamples)].entries()){
+      for(const [i,v] of (citizen?[b.band,baseCount(b.punctuality.eligible,b.quality.scheduled),baseCount(b.headway.usablePairs,b.headway.plannedPairs)]:[b.band,baseCount(b.punctuality.eligible,b.quality.scheduled),baseCount(b.headway.usablePairs,b.headway.plannedPairs),baseCount(b.occupancy.knownReceiptSamples,b.occupancy.eligibleReceiptSamples)]).entries()){
         const cell=document.createElement(i===0?'th':'td');if(i===0)cell.scope='row';cell.textContent=v;tr.append(cell);
       }
       tbody.append(tr);
@@ -348,22 +350,23 @@
   function renderMetrics(m,enhanced){
     const p=m.punctuality,h=m.headway,q=m.quality;
     const ps=p.reliable||enhanced?punctualSample(p):null,hs=h.reliable||enhanced?frequencySample(h):null;
-    text('coverage-note',count(p.eligible)+' de '+count(q.scheduled)+' pasos estimados · '+cover(p.eligible,q.scheduled)+(scoped&&ps&&!ps.reliable?' · muestra parcial':''));
+    if(citizen){text('prediction-note',p.reliable&&h.reliable?'Según las predicciones de AUVASA':'Predicciones de AUVASA · datos parciales');show('prediction-note',true);}
+    text('coverage-note',citizen?count(p.eligible)+' de '+count(q.scheduled)+' pasos con datos':count(p.eligible)+' de '+count(q.scheduled)+' pasos estimados · '+cover(p.eligible,q.scheduled)+(scoped&&ps&&!ps.reliable?' · muestra parcial':''));
     show('coverage-note',true);
     if(ps){
       const parts=roundedParts(ps);
-      text('punctual-headline',parts[0]+' % a tiempo'+(ps.reliable?'':' · muestra'));
+      text('punctual-headline',parts[0]+' % a tiempo'+(citizen||ps.reliable?'':' · muestra'));
       for(const [i,name] of ['on-time','early','late'].entries()){text(name+'-value',parts[i]+'%');$(name+'-bar').style.width=([ps.onTimeRatio,ps.earlyRatio,ps.lateRatio][i]*100)+'%'}
       show('punctual-chart',true);show('punctual-sample-status',!scoped&&!ps.reliable);
       text('punctual-sample-status','Muestra parcial, no todo el servicio.');
       text('punctual-detail',scoped?'':count(p.late5)+' estimaciones con 5 min o más de retraso.');
     }else{text('punctual-headline',enhanced?'Pocos datos':'No concluyente');text('punctual-detail',scoped?'':count(p.eligible)+' estimaciones válidas.');show('punctual-chart',false);show('punctual-sample-status',false)}
     if(hs){
-      text('frequency-headline',percent(hs.share)+' de intervalos demasiado largos'+(hs.reliable?'':' · muestra'));
+      text('frequency-headline',citizen?percent(hs.share)+' demasiado separados':percent(hs.share)+' de intervalos demasiado largos'+(hs.reliable?'':' · muestra'));
       $('interval-ok').style.width=((1-hs.share)*100)+'%';$('interval-long').style.width=(hs.share*100)+'%';show('frequency-chart',true);
       show('frequency-sample-status',!scoped&&!hs.reliable);text('frequency-sample-status','Muestra parcial, no todo el servicio.');
-      text('frequency-detail',count(h.usablePairs)+' de '+count(h.plannedPairs)+' intervalos estimados · '+cover(h.usablePairs,h.plannedPairs)+(scoped&&!hs.reliable?' · muestra parcial':''));
-    }else{text('frequency-headline',enhanced?'Pocos datos':'No concluyente');text('frequency-detail',count(h.usablePairs)+' de '+count(h.plannedPairs)+' intervalos comparables · '+cover(h.usablePairs,h.plannedPairs));show('frequency-chart',false);show('frequency-sample-status',false)}
+      text('frequency-detail',citizen?count(h.usablePairs)+' de '+count(h.plannedPairs)+' comparaciones con datos':count(h.usablePairs)+' de '+count(h.plannedPairs)+' intervalos estimados · '+cover(h.usablePairs,h.plannedPairs)+(scoped&&!hs.reliable?' · muestra parcial':''));
+    }else{text('frequency-headline',enhanced?'Pocos datos':'No concluyente');text('frequency-detail',citizen?count(h.usablePairs)+' de '+count(h.plannedPairs)+' comparaciones con datos':count(h.usablePairs)+' de '+count(h.plannedPairs)+' intervalos comparables · '+cover(h.usablePairs,h.plannedPairs));show('frequency-chart',false);show('frequency-sample-status',false)}
     show('occupancy-section',enhanced);show('line-occupancy-card',enhanced);
     if(enhanced)renderOccupancy(m.occupancy);
   }
@@ -407,8 +410,8 @@
     text('line-frequency',m?lineMetricText(hs,hs?.share,enhanced):'Sin datos');
     text('line-punctual-detail',m?baseCount(p.eligible,m.quality.scheduled)+' pasos estimados'+(ps&&!ps.reliable?' · muestra parcial':''):'');
     text('line-frequency-detail',m?baseCount(h.usablePairs,h.plannedPairs)+' intervalos estimados'+(hs&&!hs.reliable?' · muestra parcial':''):'');
-    text('line-occupancy',m?(os?sharePercent(os.groups[0].n,os.known):'Pocas lecturas'):'Sin datos');
-    text('line-occupancy-detail',m?count(o.knownReceiptSamples)+' de '+count(o.eligibleReceiptSamples)+' lecturas con datos.'+(os?' '+count(os.groups[2].n)+' marcaron lleno o muy lleno.':''):'');
+    text('line-occupancy',m?'Datos insuficientes':'Sin datos');
+    text('line-occupancy-detail',m?'No cubren todo el recorrido.':'');
   }
   $('period-select').addEventListener('change',()=>selectPeriod($('period-select').value));
   $('window-select')?.addEventListener('change',selectWindow);
