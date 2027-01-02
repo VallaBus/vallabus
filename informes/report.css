@@ -166,3 +166,12 @@ footer p{margin:10px 0}
 /* Compact editorial headlines: keep normal mobile statements on one row,
    while allowing natural wrapping for larger accessibility text scales. */
 @media(max-width:520px){.metric-section .metric-headline{font-size:clamp(20px,5.7vw,29px);letter-spacing:-.04em}.archive-section h2{font-size:clamp(25px,7vw,32px)}}
+
+/* Short citizen-facing explanations; technical counts stay in a second disclosure. */
+.method-block{padding:9px 0}
+.method-block h3{font-size:.92em;line-height:1.3;color:var(--ink);font-weight:700}
+.method-block p{margin:4px 0 0}
+#punctual-method-block:has(#punctual-method[hidden]){display:none}
+.methodology-detail{border-top:1px solid var(--line);margin-top:8px;padding-top:8px}
+.method-list{padding-left:1.2em;margin:10px 0;color:var(--muted);font-size:.88em;line-height:1.5}
+.method-list li+li{margin-top:7px}

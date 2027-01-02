@@ -19,8 +19,8 @@
   <meta property="twitter:image" content="https://vallabus.com/informes/dic24/social-preview.png">
   <link rel="icon" type="image/png" href="../favicon.png">
   <link rel="apple-touch-icon" href="../favicon.png">
-  <link rel="stylesheet" href="report.css?v=20270102s">
-  <script defer src="report.js?v=20270102s"></script>
+  <link rel="stylesheet" href="report.css?v=20270102p">
+  <script defer src="report.js?v=20270102p"></script>
 </head>
 <body>
   <header class="masthead">
@@ -77,23 +77,22 @@
       <div id="punctual-chart" class="chart" hidden>
         <div class="chart-values" aria-label="Distribución de puntualidad">
           <div class="on-time"><strong id="on-time-value"></strong><span>A tiempo</span></div>
-          <div class="early"><strong id="early-value"></strong><span>Con adelanto</span></div>
-          <div class="late"><strong id="late-value"></strong><span>Con retraso</span></div>
+          <div class="early"><strong id="early-value"></strong><span>Adelantados</span></div>
+          <div class="late"><strong id="late-value"></strong><span>Retrasados</span></div>
         </div>
         <div class="segmented-bar" aria-hidden="true"><div id="on-time-bar" class="on-time"></div><div id="early-bar" class="early"></div><div id="late-bar" class="late"></div></div>
       </div>
       <p id="punctual-detail" class="note"></p>
-      <p class="note metric-explanation">A tiempo: hasta 2 minutos antes o después del horario.</p>
+      <p id="punctual-explanation" class="note metric-explanation" hidden></p>
       <p id="punctual-sample-status" class="sample-status" hidden></p>
     </section>
     <section class="metric-section frequency" aria-labelledby="frequency-title">
-      <h2 class="eyebrow" id="frequency-title">Tiempo entre buses</h2>
+      <h2 class="eyebrow" id="frequency-title">¿Pasan con menos frecuencia?</h2>
       <h3 class="metric-headline" id="frequency-headline">Sin datos</h3>
       <div id="frequency-chart" class="frequency-chart" hidden>
-        <div class="interval-label"><span id="interval-ok-label">Resto</span><span id="interval-long-label">Más largos</span></div>
+        <div class="interval-label"><span id="interval-ok-label">Resto</span><span id="interval-long-label">Más tiempo del previsto</span></div>
         <div class="interval-bar" aria-hidden="true"><div id="interval-ok"></div><div id="interval-long"></div></div>
       </div>
-      <p class="note metric-explanation">+20 %: más de 12 min si deben pasar cada 10.</p>
       <p id="frequency-sample-status" class="sample-status" hidden></p>
       <a href="#methodology" id="method-link">Cómo se calcula</a>
     </section>
@@ -115,23 +114,45 @@
     </section>
     <details id="methodology" class="methodology">
       <summary>Cómo se calculan los datos</summary>
-      <div id="metric-coverage" hidden>
-        <p id="source-coverage" class="note"></p>
-        <p id="coverage-note" class="coverage" hidden></p>
-        <p id="frequency-detail" class="note"></p>
+      <div class="method-block">
+        <h3>¿De dónde salen?</h3>
+        <p>Predicciones de <a href="https://www.auvasa.es/datos-abiertos/">AUVASA</a> recibidas poco antes de llegar. No son horas reales de llegada.</p>
       </div>
-      <details class="sample-distribution" id="sample-distribution" hidden>
-        <summary>Datos utilizados por hora</summary>
-        <table class="sample-table">
-          <thead><tr><th scope="col">Hora</th><th scope="col">Horario</th><th scope="col">Frecuencia</th></tr></thead>
-          <tbody id="sample-bands"></tbody>
-        </table>
+      <div class="method-block" id="punctual-method-block">
+        <h3>¿Cuándo llegan a tiempo?</h3>
+        <p id="punctual-method" hidden></p>
+      </div>
+      <div class="method-block">
+        <h3>¿Cuándo pasan con menos frecuencia?</h3>
+        <p>Cuando el tiempo entre dos buses supera en más de un 20 % el previsto. Si deben pasar cada 6 min, contamos más de 7 min y 12 s.</p>
+      </div>
+      <div class="method-block">
+        <h3>¿Qué datos faltan?</h3>
+        <p>Si faltan predicciones, el informe no refleja todo el servicio. Aún no podemos medir bien la ocupación durante todo el recorrido.</p>
+      </div>
+      <details class="methodology-detail" id="method-data">
+        <summary>Más detalles sobre los datos</summary>
+        <div id="metric-coverage" hidden>
+          <p id="source-coverage" class="note"></p>
+          <p id="coverage-note" class="coverage" hidden></p>
+          <p id="frequency-detail" class="note"></p>
+        </div>
+        <details class="sample-distribution" id="sample-distribution" hidden>
+          <summary>Datos utilizados por hora</summary>
+          <table class="sample-table">
+            <thead><tr><th scope="col">Hora</th><th scope="col">Horario</th><th scope="col">Frecuencia</th></tr></thead>
+            <tbody id="sample-bands"></tbody>
+          </table>
+        </details>
+        <ul class="method-list">
+          <li>Cada dato es un paso previsto por una parada, no un bus distinto. Usamos la última predicción directa recibida hasta dos minutos antes de su llegada estimada.</li>
+          <li>Comparamos pasos consecutivos previstos del mismo recorrido, sentido y parada, si ambos tienen predicción válida. No mide la espera real ni combina recorridos distintos.</li>
+          <li>Desde el 1 de enero mostramos días cerrados con al menos 30 estimaciones o pares válidos. Con menos del 80 % de cobertura no concluimos sobre todo el servicio.</li>
+          <li>Los titulares de cada diez redondean la proporción. Los gráficos conservan los porcentajes.</li>
+          <li>Si faltan predicciones, no significa que el bus no haya pasado. La ocupación disponible procede de determinadas paradas, no de todo el recorrido.</li>
+          <li>Los informes anteriores conservan su metodología original. Las cifras no son directamente comparables con los indicadores del Ayuntamiento.</li>
+        </ul>
       </details>
-      <p>Los informes anteriores conservan su metodología original.</p>
-      <p>Usamos los horarios programados y las estimaciones directas de llegada que publica AUVASA en sus <a href="https://www.auvasa.es/datos-abiertos/">datos abiertos</a>. Una estimación no confirma que el bus haya pasado. Cada dato representa un paso por una parada, no un bus distinto.</p>
-      <p>Consideramos puntual una estimación con un máximo de dos minutos de diferencia respecto del horario previsto, recibida hasta dos minutos antes de la llegada estimada. Los adelantos y retrasos superiores a dos minutos cuentan como fuera de hora. El titular de cada diez redondea esa proporción; el gráfico conserva los porcentajes.</p>
-      <p>Comparamos los intervalos entre dos pasos consecutivamente programados del mismo recorrido, sentido y parada, cuando ambos tienen estimación válida. Marcamos dos pasos como demasiado separados si el tiempo entre ellos supera en más de un 20 % el programado. No representa el tiempo real de espera ni la combinación de distintos recorridos que pasan por la misma parada.</p>
-      <p>Desde el 1 de enero mostramos porcentajes de los días cerrados disponibles, con al menos 30 estimaciones o pares válidos. Por debajo del 80 % de cobertura no concluimos sobre todo el servicio. No mostramos porcentajes de ocupación actualmente: los datos disponibles corresponden a predicciones cercanas al paso por ciertas paradas, no a todo el recorrido. No permiten medir la ocupación de los buses durante el viaje. Las estimaciones ausentes no significan que el bus no haya circulado. Las cifras no son directamente comparables con los indicadores de explotación del Ayuntamiento.</p>
     </details>
   </main>
   <footer>

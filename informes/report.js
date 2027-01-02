@@ -39,7 +39,7 @@
   const dayFormat = new Intl.DateTimeFormat('es-ES',{timeZone:'UTC',day:'numeric',month:'long',year:'numeric'});
   const monthFormat = new Intl.DateTimeFormat('es-ES',{timeZone:'UTC',month:'long',year:'numeric'});
   const shortFormat = new Intl.DateTimeFormat('es-ES',{timeZone:'UTC',day:'numeric',month:'short',year:'numeric'});
-  let current = null, entries = [], windows = {}, windowError = false, windowAsOf = null, customReady = false, epoch = 0, controller;
+  let current = null, entries = [], windows = {}, windowError = false, windowAsOf = null, customReady = false, epoch = 0, controller, seriesMethod='v1';
   const check = (v, msg = 'Datos no válidos') => { if (!v) throw new Error(msg); };
   function parseDate(s) {
     check(/^\d{4}-\d{2}-\d{2}$/.test(s));
@@ -128,24 +128,29 @@
   }
   function manifest(m) {
     check(obj(m)&&m.schemaVersion===1&&int(m.generation)&&obj(m.periods));
+    const nextMethod=m.seriesMethodologyVersion===undefined?'v1':m.seriesMethodologyVersion;
+    check(nextMethod==='v1'&&m.methodologyStart===undefined||nextMethod==='v2'&&m.methodologyStart===SAMPLE_START);
     const list=Object.entries(m.periods);check(list.length<=500 && (m.generation>0 || !list.length));
     const periods=list.map(([key,e])=>{
       check(obj(e)&&typeof e.file==='string'&&ID.test(e.sha256||''));
       const match=FILE.exec(e.file);check(match);
       const p=period(e.period);check(keyOf(p)===key&&match[1]===p.kind&&match[2]===p.start&&match[3]===p.end&&match[4]===e.sha256);
       const url=new URL(e.file,base);check(url.origin===base.origin&&url.pathname===base.pathname+e.file&&!url.search&&!url.hash);
-      return {key,p,url,digest:e.sha256};
+      const method=nextMethod==='v2'&&p.start>=SAMPLE_START?'v2':'v1';
+      check(!(nextMethod==='v2'&&p.start<SAMPLE_START&&p.end>=SAMPLE_START),'Periodo mezcla dos métodos');
+      check(method==='v2'?e.methodologyVersion==='v2':e.methodologyVersion===undefined||e.methodologyVersion==='v1');
+      return {key,p,url,digest:e.sha256,method};
     }).sort((a,b)=>b.p.end.localeCompare(a.p.end)||KINDS[b.p.kind]-KINDS[a.p.kind]);
-    windows={};windowError=false;windowAsOf=null;customReady=false;
+    windows={};windowError=false;windowAsOf=null;customReady=false;seriesMethod=nextMethod;
     if(temporal&&m.windows!==undefined){
       try{
-        const w=m.windows;check(obj(w)&&obj(w.periods)&&ID.test(w.inputDigest||''));const asOf=isoDate(parseDate(w.asOf));
+        const w=m.windows;check(obj(w)&&obj(w.periods)&&ID.test(w.inputDigest||''));check(seriesMethod==='v2'?w.methodologyVersion==='v2':w.methodologyVersion===undefined||w.methodologyVersion==='v1');const asOf=isoDate(parseDate(w.asOf));
         check(fixture||asOf<=todayMadrid());check(w.customRange===undefined||typeof w.customRange==='boolean');
         const result={};for(const [kind,e] of Object.entries(w.periods)){
           check(WINDOW_KINDS.has(kind)&&obj(e)&&typeof e.file==='string'&&ID.test(e.sha256||''));
           const match=WINDOW_FILE.exec(e.file),p=windowPeriod(e.period,asOf);check(match&&kind===p.kind&&kind===match[1]&&p.start===match[2]&&p.end===match[3]&&e.sha256===match[4]);
           const url=new URL(e.file,base);check(url.origin===base.origin&&url.pathname===base.pathname+e.file&&!url.search&&!url.hash);
-          result[kind]={key:kind,p,url,digest:e.sha256,asOf};
+          check(seriesMethod==='v2'?e.methodologyVersion==='v2':e.methodologyVersion===undefined||e.methodologyVersion==='v1');result[kind]={key:kind,p,url,digest:e.sha256,asOf,method:seriesMethod};
         }
         windows=result;windowAsOf=asOf;customReady=w.customRange===true;
       }catch(e){windowError=true;}
@@ -179,7 +184,10 @@
     return m;
   }
   function artifact(a,e) {
-    check(obj(a)&&a.schemaVersion===1&&a.methodologyVersion==='v1'&&(!a.testOnly||fixture));
+    check(obj(a)&&a.schemaVersion===1&&a.methodologyVersion===e.method&&(!a.testOnly||fixture));
+    const md=a.methodology,v2=a.methodologyVersion==='v2';
+    check(obj(md)&&JSON.stringify(md.leadSeconds)==='[0,120]'&&md.unit==='scheduled_stop_passes'&&md.arrival==='last_direct_forecast_not_confirmed'&&md.outlierAbsSeconds===7200&&md.minimumSample===30&&md.minimumCoverage===.8&&md.headway==='consecutive_scheduled_same_exact_path_stop_sequence_day_both_forecasts'&&md.headwayHistogramBinSeconds===60&&md.headwayOverflowAboveSeconds===10800&&md.occupancy==='same_trip_receipt_deduplicated_not_vehicle_segment_measurement'&&md.timeBand==='scheduled_local_Madrid_time_later_pass_for_interval');
+    check(v2?JSON.stringify(md.onTimeSeconds)==='[-60,180]'&&md.onTimeLowerInclusive===true&&md.onTimeUpperInclusive===false&&$('punctual-explanation')&&$('punctual-method'):JSON.stringify(md.onTimeSeconds)==='[-120,120]'&&md.onTimeLowerInclusive===undefined&&md.onTimeUpperInclusive===undefined);
     check(obj(a.source)&&a.source.kind==='official_GTFS_RT_forecasts'&&ID.test(a.source.inputDigest||''));
     const window=RANGE_KINDS.has(e.p.kind),custom=e.p.kind==='custom',p=window?windowPeriod(a.period,e.asOf,custom?e.p:undefined):period(a.period);check(keyOf(p)===keyOf(e.p)&&p.expectedDays===e.p.expectedDays);
     if(custom)check(a.source.inputDigest===e.inputDigest);
@@ -249,7 +257,11 @@
     finally{clearTimeout(timeout)}
   }
   function displayArtifact(a){
-    current=a;show('fixture-label',a.testOnly===true&&fixture);
+    current=a;
+    if($('punctual-method')){
+      text('punctual-method',a.methodologyVersion==='v2'?'Hasta 1 minuto antes o menos de 3 minutos después del horario.':'Hasta 2 minutos antes o después del horario.');show('punctual-method',true);
+    }
+    show('fixture-label',a.testOnly===true&&fixture);
     const window=RANGE_KINDS.has(a.period.kind);if(temporal){if(window)describeRange(a.period);else clearRange();}
     text('report-status',a.testOnly?'Datos simulados para esta prueba local, no son resultados reales.':window&&!a.period.completeDays?'Sin datos aún':'Periodo verificado');
     if(temporal&&!a.testOnly)$('report-status').classList.add('sr-only');
@@ -281,13 +293,13 @@
       const bytes=await load(url,controller.signal,2*1024*1024,'no-store',response=>{digest=response.headers.get('X-Content-SHA256');inputDigest=response.headers.get('X-Input-Digest');check(ID.test(digest||'')&&ID.test(inputDigest||''));});
       check(globalThis.crypto?.subtle,'No se pudo verificar el archivo');
       const hash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes))).map(x=>x.toString(16).padStart(2,'0')).join('');check(hash===digest,'El archivo no supera la verificación');
-      const a=artifact(json(bytes),{p:{kind:'custom',...expected},asOf,inputDigest});if(token!==epoch)return;
+      const a=artifact(json(bytes),{p:{kind:'custom',...expected},asOf,inputDigest,method:seriesMethod});if(token!==epoch)return;
       displayArtifact(a);
     }catch(e){if(token!==epoch)return;clear('No hemos podido verificar los datos de este periodo.');text('custom-error','Vuelve a intentarlo.');}
     finally{clearTimeout(timeout);if(token===epoch)$('custom-apply').disabled=false;}
   }
   function clear(status) {
-    current=null;show('prediction-note',false);show('metric-coverage',false);show('fixture-label',false);$('report-status').classList.remove('sr-only');text('report-status',status);
+    current=null;show('punctual-explanation',false);show('punctual-method',false);if($('punctual-explanation'))text('punctual-explanation','');if($('punctual-method'))text('punctual-method','');show('prediction-note',false);show('metric-coverage',false);show('fixture-label',false);$('report-status').classList.remove('sr-only');text('report-status',status);
     text('punctual-headline','Sin datos');show('punctual-chart',false);show('coverage-note',false);
     text('punctual-detail','');
     text('frequency-headline','Sin datos');show('frequency-chart',false);
@@ -367,9 +379,18 @@
     const k=Math.round(scaled);
     return k+' de cada 10, '+suffix;
   }
+  function frequencyHeadline(n,d){
+    if(n===0)return 'Nunca en los datos';
+    if(n===d)return 'Todas las veces';
+    const scaled=n/d*10;
+    if(scaled<.5)return 'Menos de 1 de cada 10';
+    if(scaled>=9.5)return 'Casi todas las veces';
+    return Math.round(scaled)+' de cada 10 veces';
+  }
   function renderMetrics(m,enhanced){
     const p=m.punctuality,h=m.headway,q=m.quality;
     const ps=p.reliable||enhanced?punctualSample(p):null,hs=h.reliable||enhanced?frequencySample(h):null;
+    if($('punctual-explanation')){text('punctual-explanation',current?.methodologyVersion==='v2'?'A tiempo: hasta 1 min antes, menos de 3 min de retraso.':'A tiempo: hasta 2 min antes o después del horario.');show('punctual-explanation',!!ps);}
     if(citizen){text('prediction-note',p.reliable&&h.reliable?'Según las predicciones de AUVASA':'Predicciones de AUVASA · datos parciales');show('prediction-note',true);}
     if(tenLayout){
       show('metric-coverage',true);
@@ -386,11 +407,11 @@
       text('punctual-detail',scoped?'':count(p.late5)+' estimaciones con 5 min o más de retraso.');
     }else{text('punctual-headline',enhanced?'Pocos datos':'No concluyente');text('punctual-detail',scoped?'':count(p.eligible)+' estimaciones válidas.');show('punctual-chart',false);show('punctual-sample-status',false)}
     if(hs){
-      text('frequency-headline',tenLayout?tenHeadline(h.above20pct,h.usablePairs,'más separados','Ninguno más separado','Todos más separados'):citizen?percent(hs.share)+' demasiado separados':percent(hs.share)+' de intervalos demasiado largos'+(hs.reliable?'':' · muestra'));
+      text('frequency-headline',tenLayout?frequencyHeadline(h.above20pct,h.usablePairs):citizen?percent(hs.share)+' demasiado separados':percent(hs.share)+' de intervalos demasiado largos'+(hs.reliable?'':' · muestra'));
       if(tenLayout){
         const long=Math.round(hs.share*100);
         text('interval-ok-label',(hs.share>0&&hs.share<.01?'>99 %':hs.share<1&&hs.share>.99?'<1 %':(100-long)+' %')+' resto');
-        text('interval-long-label',(hs.share>0&&hs.share<.01?'<1 %':hs.share<1&&hs.share>.99?'>99 %':long+' %')+' más largos');
+        text('interval-long-label',(hs.share>0&&hs.share<.01?'<1 %':hs.share<1&&hs.share>.99?'>99 %':long+' %')+' más tiempo del previsto');
       }
       $('interval-ok').style.width=((1-hs.share)*100)+'%';$('interval-long').style.width=(hs.share*100)+'%';show('frequency-chart',true);
       show('frequency-sample-status',!scoped&&!hs.reliable);text('frequency-sample-status','Muestra parcial, no todo el servicio.');
@@ -430,7 +451,7 @@
     $('direction-select').disabled=!line;
     show('direction-control',directions.length>1||!!requestedDirection);
     if(requestedLine&&!line){
-      scopeNotice('Sin datos para esta línea.');
+      scopeNotice('Sin datos para esta línea.');show('punctual-explanation',false);
       show('prediction-note',false);show('metric-coverage',false);show('sample-distribution',false);
       $('sample-bands').replaceChildren();
       for(const id of ['punctual-headline','frequency-headline','occupancy-headline'])text(id,'Sin datos');
