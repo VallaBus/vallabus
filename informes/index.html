@@ -19,8 +19,8 @@
   <meta property="twitter:image" content="https://vallabus.com/informes/dic24/social-preview.png">
   <link rel="icon" type="image/png" href="../favicon.png">
   <link rel="apple-touch-icon" href="../favicon.png">
-  <link rel="stylesheet" href="report.css?v=20270102t">
-  <script defer src="report.js?v=20270102t"></script>
+  <link rel="stylesheet" href="report.css?v=20270102s">
+  <script defer src="report.js?v=20270102s"></script>
 </head>
 <body>
   <header class="masthead">
@@ -67,6 +67,7 @@
           <select id="direction-select"></select>
         </div>
       </div>
+      <p id="scope-note" class="prediction-note" role="status" hidden></p>
       <p id="prediction-note" class="prediction-note" hidden></p>
       <button id="retry" type="button" hidden>Volver a intentar</button>
     </section>
@@ -92,7 +93,7 @@
         <div class="interval-label"><span id="interval-ok-label">Resto</span><span id="interval-long-label">Más largos</span></div>
         <div class="interval-bar" aria-hidden="true"><div id="interval-ok"></div><div id="interval-long"></div></div>
       </div>
-      <p class="note metric-explanation">Más de un 20 % por encima de lo previsto: más de 12 min si deberían pasar cada 10.</p>
+      <p class="note metric-explanation">+20 %: más de 12 min si deben pasar cada 10.</p>
       <p id="frequency-sample-status" class="sample-status" hidden></p>
       <a href="#methodology" id="method-link">Cómo se calcula</a>
     </section>

@@ -28,6 +28,8 @@
   const temporal = Boolean($('window-select'));
   const citizen = Boolean($('prediction-note'));
   const tenLayout = Boolean($('metric-coverage'));
+  const keepScope = Boolean($('scope-note'));
+  let requestedLine='',requestedLineLabel='',requestedDirection='';
   const int = n => Number.isSafeInteger(n) && n >= 0;
   const ratio = n => typeof n === 'number' && Number.isFinite(n) && n >= 0 && n <= 1;
   const str = (v, max = 300) => typeof v === 'string' && v.length > 0 && v.length <= max;
@@ -251,7 +253,7 @@
     const window=RANGE_KINDS.has(a.period.kind);if(temporal){if(window)describeRange(a.period);else clearRange();}
     text('report-status',a.testOnly?'Datos simulados para esta prueba local, no son resultados reales.':window&&!a.period.completeDays?'Sin datos aún':'Periodo verificado');
     if(temporal&&!a.testOnly)$('report-status').classList.add('sr-only');
-    if(window&&!a.period.completeDays){show('occupancy-section',true);return}
+    if(window&&!a.period.completeDays){show('occupancy-section',true);if(keepScope)render(a);return}
     render(a);
   }
   function openCustom(){
@@ -295,7 +297,12 @@
     show('sample-distribution',false);$('sample-bands').replaceChildren();
     show('occupancy-section',false);show('line-occupancy-card',false);
     for(const id of ['punctual-sample-status','frequency-sample-status'])show(id,false);
-    $('line-select').replaceChildren(new Option('Todas las líneas',''));$('line-select').disabled=true;$('direction-select').replaceChildren();show('direction-control',false);if(!scoped)lineMetrics(null);
+    if(keepScope){
+      $('line-select').replaceChildren(new Option(requestedLineLabel||'Todas las líneas',requestedLine));
+      $('direction-select').replaceChildren(new Option(requestedDirection,requestedDirection));show('direction-control',!!requestedDirection);$('direction-select').disabled=true;
+      text('scope-note','');show('scope-note',false);
+    }else{$('line-select').replaceChildren(new Option('Todas las líneas',''));$('direction-select').replaceChildren();show('direction-control',false);}
+    $('line-select').disabled=true;if(!scoped)lineMetrics(null);
   }
   // An eligible count below the reliable-coverage gate is still a real
   // descriptive sample. Never overwrite the source reliable flag or ratios.
@@ -354,12 +361,11 @@
   function tenHeadline(n,d,suffix,none,all){
     if(n===0)return none;
     if(n===d)return all;
-    suffix=suffix.replace('más largos','más\u00a0largos');
     const scaled=n/d*10;
-    if(scaled<.5)return 'Menos de 1 de cada 10'.replaceAll(' ','\u00a0')+' '+suffix;
+    if(scaled<.5)return 'Menos de 1/10 '+suffix;
     if(scaled>=9.5)return 'Casi todos '+suffix;
-    const k=Math.round(scaled),displayed=Math.round(n/d*100);
-    return ((displayed===k*10?'':'Aprox. ')+k+' de cada 10').replaceAll(' ','\u00a0')+' '+suffix;
+    const k=Math.round(scaled);
+    return k+' de cada 10, '+suffix;
   }
   function renderMetrics(m,enhanced){
     const p=m.punctuality,h=m.headway,q=m.quality;
@@ -373,14 +379,14 @@
     show('coverage-note',true);
     if(ps){
       const parts=roundedParts(ps);
-      text('punctual-headline',tenLayout?tenHeadline(p.early+p.late,p.eligible,'fuera de hora','Ningún paso fuera de hora','Todos fuera de hora'):parts[0]+' % a tiempo'+(citizen||ps.reliable?'':' · muestra'));
+      text('punctual-headline',tenLayout?tenHeadline(p.early+p.late,p.eligible,'fuera de hora','Ninguno fuera de hora','Todos fuera de hora'):parts[0]+' % a tiempo'+(citizen||ps.reliable?'':' · muestra'));
       for(const [i,name] of ['on-time','early','late'].entries()){text(name+'-value',parts[i]+'%');$(name+'-bar').style.width=([ps.onTimeRatio,ps.earlyRatio,ps.lateRatio][i]*100)+'%'}
       show('punctual-chart',true);show('punctual-sample-status',!scoped&&!ps.reliable);
       text('punctual-sample-status','Muestra parcial, no todo el servicio.');
       text('punctual-detail',scoped?'':count(p.late5)+' estimaciones con 5 min o más de retraso.');
     }else{text('punctual-headline',enhanced?'Pocos datos':'No concluyente');text('punctual-detail',scoped?'':count(p.eligible)+' estimaciones válidas.');show('punctual-chart',false);show('punctual-sample-status',false)}
     if(hs){
-      text('frequency-headline',tenLayout?tenHeadline(h.above20pct,h.usablePairs,'más largos de lo previsto','Ningún tiempo excesivo','Todos más largos de lo previsto'):citizen?percent(hs.share)+' demasiado separados':percent(hs.share)+' de intervalos demasiado largos'+(hs.reliable?'':' · muestra'));
+      text('frequency-headline',tenLayout?tenHeadline(h.above20pct,h.usablePairs,'más separados','Ninguno más separado','Todos más separados'):citizen?percent(hs.share)+' demasiado separados':percent(hs.share)+' de intervalos demasiado largos'+(hs.reliable?'':' · muestra'));
       if(tenLayout){
         const long=Math.round(hs.share*100);
         text('interval-ok-label',(hs.share>0&&hs.share<.01?'>99 %':hs.share<1&&hs.share>.99?'<1 %':(100-long)+' %')+' resto');
@@ -397,11 +403,57 @@
     const sorted=[...a.groups.lines].sort((a,b)=>a.code.localeCompare(b.code,'es',{numeric:true}));
     const options=sorted.map(l=>new Option(l.label.startsWith('Línea '+l.code)?l.label:l.code+' · '+l.label,l.id));
     if(scoped)options.unshift(new Option('Todas las líneas',''));
+    if(keepScope&&requestedLine&&!sorted.some(l=>l.id===requestedLine))options.push(new Option(requestedLineLabel+' · sin datos',requestedLine));
     $('line-select').replaceChildren(...(options.length?options:[new Option('Aún no hay líneas verificadas')]));$('line-select').disabled=!sorted.length;
     if(!scoped){renderMetrics(a.totals,RANGE_KINDS.has(a.period.kind)||a.period.start>=SAMPLE_START);if(RANGE_KINDS.has(a.period.kind)||a.period.start>=SAMPLE_START)renderDistribution(a);}
-    renderLine();
+    if(keepScope){
+      $('line-select').value=requestedLine;
+      $('line-select').disabled=!sorted.length&&!requestedLine;
+      renderRetainedScope();
+    }else renderLine();
   }
-  function renderLine(){
+  function scopeNotice(message){
+    text('scope-note',message);show('scope-note',!!message);
+  }
+  // Selection is intent, independent of the currently loaded period.
+  // Route IDs and exact headsigns are the validated aggregate keys.
+  function renderRetainedScope(){
+    if(!current)return;
+    const line=current.groups.lines.find(l=>l.id===requestedLine);
+    if(line)requestedLineLabel=$('line-select').selectedOptions[0].textContent;
+    const directions=line?current.groups.directions.filter(d=>d.routeId===line.id):[];
+    const chosen=directions.find(d=>d.headsign===requestedDirection);
+    const missingDirection=!!requestedDirection&&!chosen;
+    const opts=[new Option('Todos los sentidos',''),...directions.map(d=>new Option(d.headsign,d.headsign))];
+    if(missingDirection)opts.push(new Option(requestedDirection+' · sin datos',requestedDirection));
+    $('direction-select').replaceChildren(...opts);$('direction-select').value=requestedDirection;
+    $('direction-select').disabled=!line;
+    show('direction-control',directions.length>1||!!requestedDirection);
+    if(requestedLine&&!line){
+      scopeNotice('Sin datos para esta línea.');
+      show('prediction-note',false);show('metric-coverage',false);show('sample-distribution',false);
+      $('sample-bands').replaceChildren();
+      for(const id of ['punctual-headline','frequency-headline','occupancy-headline'])text(id,'Sin datos');
+      for(const id of ['punctual-chart','frequency-chart','occupancy-chart','occupancy-bar','punctual-sample-status','frequency-sample-status'])show(id,false);
+      for(const id of ['punctual-detail','coverage-note','frequency-detail','source-coverage','occupancy-detail'])text(id,'');
+      show('occupancy-section',RANGE_KINDS.has(current.period.kind)||current.period.start>=SAMPLE_START);
+      return;
+    }
+    if(!requestedLine&&!current.groups.lines.length&&RANGE_KINDS.has(current.period.kind)&&!current.period.completeDays){
+      scopeNotice('');return;
+    }
+    scopeNotice(missingDirection?'Sin datos en este sentido. Se muestran todos.':'');
+    renderScope(chosen||line||null);
+  }
+  function renderLine(event){
+    if(keepScope){
+      if(event){
+        requestedLine=$('line-select').value;requestedLineLabel=requestedLine?$('line-select').selectedOptions[0].textContent:'';requestedDirection='';
+        // Once the user chooses another scope, don't offer a stale missing line.
+        for(const option of [...$('line-select').options])if(option.value&&option.value!==requestedLine&&!current.groups.lines.some(l=>l.id===option.value))option.remove();
+      }
+      renderRetainedScope();return;
+    }
     const line=current?.groups.lines.find(l=>l.id===$('line-select').value);
     const options=line?current.groups.directions.filter(d=>d.routeId===line.id):[];
     $('direction-select').replaceChildren(new Option('Todos los sentidos',''),...options.map((d,i)=>new Option(d.headsign,String(i))));
@@ -409,6 +461,7 @@
     if(scoped){renderScope(line||null);}else lineMetrics(line||null);
   }
   function renderDirection(){
+    if(keepScope){requestedDirection=$('direction-select').value;renderRetainedScope();return;}
     const line=current?.groups.lines.find(l=>l.id===$('line-select').value);if(!line){if(scoped)renderScope(null);else lineMetrics(null);return}
     const options=current.groups.directions.filter(d=>d.routeId===line.id),v=$('direction-select').value,m=v===''?line:options[Number(v)]||line;
     if(scoped)renderScope(m);else lineMetrics(m);
