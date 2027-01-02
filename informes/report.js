@@ -221,7 +221,7 @@
     if(temporal){$('window-select').disabled=true;clearRange();}
     try{
       entries=manifest(json(await load(new URL('manifest.json',base),controller.signal,1024*1024,'no-cache')));if(token!==epoch)return;
-      const days=temporal?entries.filter(e=>e.p.kind==='daily'):entries;
+      const days=entries.filter(e=>e.p.start>=SAMPLE_START&&(!temporal||e.p.kind==='daily'));
       $('period-select').replaceChildren(...(days.length?days.map(e=>new Option(temporal?shortFormat.format(parseDate(e.p.start)).replace(/\./g,''):label(e.p),e.key)):[new Option('Sin días disponibles')]));
       $('period-select').disabled=!days.length;
       clearTimeout(timeout);
