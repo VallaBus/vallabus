@@ -39,10 +39,17 @@
   const dayFormat = new Intl.DateTimeFormat('es-ES',{timeZone:'UTC',day:'numeric',month:'long',year:'numeric'});
   const monthFormat = new Intl.DateTimeFormat('es-ES',{timeZone:'UTC',month:'long',year:'numeric'});
   const shortFormat = new Intl.DateTimeFormat('es-ES',{timeZone:'UTC',day:'numeric',month:'short',year:'numeric'});
-  const FREQ_REFERENCE={version:'2027-01-02.1',sha256:'78b66d8ee249673ad3fe2465aa67e7a1a426f5dda15edad7be70ee095f31eccc'};
-  const validFrequencyReference=r=>obj(r)&&Object.keys(r).length===2&&r.version===FREQ_REFERENCE.version&&r.sha256===FREQ_REFERENCE.sha256;
-  const validMethodRef=(entry,method)=>method==='v3'?entry.methodologyVersion==='v3'&&validFrequencyReference(entry.frequencyReference):method==='v2'?entry.methodologyVersion==='v2'&&entry.frequencyReference===undefined:(entry.methodologyVersion===undefined||entry.methodologyVersion==='v1')&&entry.frequencyReference===undefined;
-  let current = null, entries = [], windows = {}, windowError = false, windowAsOf = null, customReady = false, epoch = 0, controller, seriesMethod='v1';
+  // A new reference revision must be explicitly pinned, with its exact
+  // calculation scope and immutable public reference page. No mixing between
+  // otherwise supported revisions within one fetched manifest or custom range.
+  const FREQ_REFERENCES={
+    '2027-01-02.1':{sha256:'78b66d8ee249673ad3fe2465aa67e7a1a426f5dda15edad7be70ee095f31eccc',page:'frecuencias.html',headway:'positive_consecutive_direct_forecast_gap_above_published_max_same_service_day_same_band_prefix_compatible_boarding_stream',scope:'municipal_calendar_and_dated_operator_exceptions_no_ambiguous_tram_no_terminal_only'},
+    '2027-01-02.2':{sha256:'291b68fb0c2a9ef7654d3dae322d64c030a92ab270d2b49ec766b8b184200b01',page:'frecuencias-20270102-2.html',headway:'positive_consecutive_direct_forecast_gap_above_published_max_same_service_day_same_band_validated_boarding_stream',scope:'municipal_calendar_and_dated_operator_exceptions_verified_directed_sections_no_terminal_only_shared_outbound_L3_destination_unknown'}
+  };
+  const frequencyReference=r=>obj(r)&&Object.keys(r).length===2&&typeof r.version==='string'&&Object.hasOwn(FREQ_REFERENCES,r.version)&&r.sha256===FREQ_REFERENCES[r.version].sha256?FREQ_REFERENCES[r.version]:null;
+  const sameFrequencyReference=(a,b)=>!!frequencyReference(a)&&!!frequencyReference(b)&&a.version===b.version&&a.sha256===b.sha256;
+  const validMethodRef=(entry,method,ref)=>method==='v3'?entry.methodologyVersion==='v3'&&sameFrequencyReference(entry.frequencyReference,ref):method==='v2'?entry.methodologyVersion==='v2'&&entry.frequencyReference===undefined:(entry.methodologyVersion===undefined||entry.methodologyVersion==='v1')&&entry.frequencyReference===undefined;
+  let current = null, entries = [], windows = {}, windowError = false, windowAsOf = null, customReady = false, epoch = 0, controller, seriesMethod='v1', seriesReference;
   const check = (v, msg = 'Datos no válidos') => { if (!v) throw new Error(msg); };
   function parseDate(s) {
     check(/^\d{4}-\d{2}-\d{2}$/.test(s));
@@ -139,7 +146,7 @@
   function manifest(m) {
     check(obj(m)&&m.schemaVersion===1&&int(m.generation)&&obj(m.periods));
     const nextMethod=m.seriesMethodologyVersion===undefined?'v1':m.seriesMethodologyVersion;
-    check(nextMethod==='v1'&&m.methodologyStart===undefined&&m.frequencyReference===undefined||nextMethod==='v2'&&m.methodologyStart===SAMPLE_START&&m.frequencyReference===undefined||nextMethod==='v3'&&m.methodologyStart===SAMPLE_START&&validFrequencyReference(m.frequencyReference));
+    check(nextMethod==='v1'&&m.methodologyStart===undefined&&m.frequencyReference===undefined||nextMethod==='v2'&&m.methodologyStart===SAMPLE_START&&m.frequencyReference===undefined||nextMethod==='v3'&&m.methodologyStart===SAMPLE_START&&frequencyReference(m.frequencyReference));
     const list=Object.entries(m.periods);check(list.length<=500 && (m.generation>0 || !list.length));
     const periods=list.map(([key,e])=>{
       check(obj(e)&&typeof e.file==='string'&&ID.test(e.sha256||''));
@@ -148,19 +155,19 @@
       const url=new URL(e.file,base);check(url.origin===base.origin&&url.pathname===base.pathname+e.file&&!url.search&&!url.hash);
       const method=nextMethod!=='v1'&&p.start>=SAMPLE_START?nextMethod:'v1';
       check(!(nextMethod!=='v1'&&p.start<SAMPLE_START&&p.end>=SAMPLE_START),'Periodo mezcla dos métodos');
-      check(validMethodRef(e,method));
-      return {key,p,url,digest:e.sha256,method};
+      check(validMethodRef(e,method,m.frequencyReference));
+      return {key,p,url,digest:e.sha256,method,reference:method==='v3'?m.frequencyReference:undefined};
     }).sort((a,b)=>b.p.end.localeCompare(a.p.end)||KINDS[b.p.kind]-KINDS[a.p.kind]);
-    windows={};windowError=false;windowAsOf=null;customReady=false;seriesMethod=nextMethod;
+    windows={};windowError=false;windowAsOf=null;customReady=false;seriesMethod=nextMethod;seriesReference=m.frequencyReference;
     if(temporal&&m.windows!==undefined){
       try{
-        const w=m.windows;check(obj(w)&&obj(w.periods)&&ID.test(w.inputDigest||''));check(validMethodRef(w,seriesMethod));const asOf=isoDate(parseDate(w.asOf));
+        const w=m.windows;check(obj(w)&&obj(w.periods)&&ID.test(w.inputDigest||''));check(validMethodRef(w,seriesMethod,seriesReference));const asOf=isoDate(parseDate(w.asOf));
         check(fixture||asOf<=todayMadrid());check(w.customRange===undefined||typeof w.customRange==='boolean');
         const result={};for(const [kind,e] of Object.entries(w.periods)){
           check(WINDOW_KINDS.has(kind)&&obj(e)&&typeof e.file==='string'&&ID.test(e.sha256||''));
           const match=WINDOW_FILE.exec(e.file),p=windowPeriod(e.period,asOf);check(match&&kind===p.kind&&kind===match[1]&&p.start===match[2]&&p.end===match[3]&&e.sha256===match[4]);
           const url=new URL(e.file,base);check(url.origin===base.origin&&url.pathname===base.pathname+e.file&&!url.search&&!url.hash);
-          check(validMethodRef(e,seriesMethod));result[kind]={key:kind,p,url,digest:e.sha256,asOf,method:seriesMethod};
+          check(validMethodRef(e,seriesMethod,seriesReference));result[kind]={key:kind,p,url,digest:e.sha256,asOf,method:seriesMethod,reference:seriesReference};
         }
         windows=result;windowAsOf=asOf;customReady=w.customRange===true;
       }catch(e){windowError=true;}
@@ -207,7 +214,8 @@
     const md=a.methodology,v3=a.methodologyVersion==='v3',v2=a.methodologyVersion!=='v1';
     check(obj(md)&&JSON.stringify(md.leadSeconds)==='[0,120]'&&md.unit==='scheduled_stop_passes'&&md.arrival==='last_direct_forecast_not_confirmed'&&md.outlierAbsSeconds===7200&&md.minimumSample===30&&md.minimumCoverage===.8&&md.headway==='consecutive_scheduled_same_exact_path_stop_sequence_day_both_forecasts'&&md.headwayHistogramBinSeconds===60&&md.headwayOverflowAboveSeconds===10800&&md.occupancy==='same_trip_receipt_deduplicated_not_vehicle_segment_measurement'&&md.timeBand==='scheduled_local_Madrid_time_later_pass_for_interval');
     check(v2?JSON.stringify(md.onTimeSeconds)==='[-60,180]'&&md.onTimeLowerInclusive===true&&md.onTimeUpperInclusive===false&&$('punctual-explanation')&&$('punctual-method'):JSON.stringify(md.onTimeSeconds)==='[-120,120]'&&md.onTimeLowerInclusive===undefined&&md.onTimeUpperInclusive===undefined);
-    check(v3?validFrequencyReference(a.frequencyReference)&&validFrequencyReference(md.advertisedFrequencyReference)&&md.advertisedHeadway==='positive_consecutive_direct_forecast_gap_above_published_max_same_service_day_same_band_prefix_compatible_boarding_stream'&&md.advertisedScope==='municipal_calendar_and_dated_operator_exceptions_no_ambiguous_tram_no_terminal_only'&&$('frequency-reference-note')&&$('frequency-method-title')&&$('frequency-method')&&$('frequency-table-link'):a.frequencyReference===undefined&&md.advertisedFrequencyReference===undefined&&md.advertisedHeadway===undefined&&md.advertisedScope===undefined);
+    const ref=frequencyReference(e.reference);
+    check(v3?ref&&sameFrequencyReference(a.frequencyReference,e.reference)&&sameFrequencyReference(md.advertisedFrequencyReference,e.reference)&&md.advertisedHeadway===ref.headway&&md.advertisedScope===ref.scope&&$('frequency-reference-note')&&$('frequency-method-title')&&$('frequency-method')&&$('frequency-table-link')?.querySelector('a'):a.frequencyReference===undefined&&md.advertisedFrequencyReference===undefined&&md.advertisedHeadway===undefined&&md.advertisedScope===undefined);
     check(obj(a.source)&&a.source.kind==='official_GTFS_RT_forecasts'&&ID.test(a.source.inputDigest||''));
     const window=RANGE_KINDS.has(e.p.kind),custom=e.p.kind==='custom',p=window?windowPeriod(a.period,e.asOf,custom?e.p:undefined):period(a.period);check(keyOf(p)===keyOf(e.p)&&p.expectedDays===e.p.expectedDays);
     if(custom)check(a.source.inputDigest===e.inputDigest);
@@ -281,7 +289,7 @@
     if($('punctual-method')){
       text('punctual-method',a.methodologyVersion!=='v1'?'Hasta 1 minuto antes o menos de 3 minutos después del horario.':'Hasta 2 minutos antes o después del horario.');show('punctual-method',true);
     }
-    if($('frequency-method-title')){const v3=a.methodologyVersion==='v3';text('frequency-title',v3?'¿Cumplen la frecuencia anunciada?':'¿Pasan con menos frecuencia?');text('frequency-method-title',v3?'¿Cómo se comprueba la frecuencia?':'¿Cuándo pasan con menos frecuencia?');text('frequency-method',v3?'Contamos si el tiempo estimado entre dos buses del mismo tramo supera el último máximo publicado para ese horario. Sin referencia o predicción, no cuenta.':'Cuando el tiempo entre dos buses supera en más de un 20 % el previsto. Si deben pasar cada 6 min, contamos más de 7 min y 12 s.');show('frequency-table-link',v3);}
+    if($('frequency-method-title')){const v3=a.methodologyVersion==='v3';text('frequency-title',v3?'¿Cumplen la frecuencia anunciada?':'¿Pasan con menos frecuencia?');text('frequency-method-title',v3?'¿Cómo se comprueba la frecuencia?':'¿Cuándo pasan con menos frecuencia?');text('frequency-method',v3?'Contamos si el tiempo estimado entre dos buses del mismo tramo supera el último máximo publicado para ese horario. Sin referencia o predicción, no cuenta.':'Cuando el tiempo entre dos buses supera en más de un 20 % el previsto. Si deben pasar cada 6 min, contamos más de 7 min y 12 s.');if(v3)$('frequency-table-link').querySelector('a').href=frequencyReference(a.frequencyReference).page;show('frequency-table-link',v3);}
     show('fixture-label',a.testOnly===true&&fixture);
     const window=RANGE_KINDS.has(a.period.kind);if(temporal){if(window)describeRange(a.period);else clearRange();}
     text('report-status',a.testOnly?'Datos simulados para esta prueba local, no son resultados reales.':window&&!a.period.completeDays?'Sin datos aún':'Periodo verificado');
@@ -314,7 +322,7 @@
       const bytes=await load(url,controller.signal,2*1024*1024,'no-store',response=>{digest=response.headers.get('X-Content-SHA256');inputDigest=response.headers.get('X-Input-Digest');check(ID.test(digest||'')&&ID.test(inputDigest||''));});
       check(globalThis.crypto?.subtle,'No se pudo verificar el archivo');
       const hash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes))).map(x=>x.toString(16).padStart(2,'0')).join('');check(hash===digest,'El archivo no supera la verificación');
-      const a=artifact(json(bytes),{p:{kind:'custom',...expected},asOf,inputDigest,method:seriesMethod});if(token!==epoch)return;
+      const a=artifact(json(bytes),{p:{kind:'custom',...expected},asOf,inputDigest,method:seriesMethod,reference:seriesReference});if(token!==epoch)return;
       displayArtifact(a);
     }catch(e){if(token!==epoch)return;clear('No hemos podido verificar los datos de este periodo.');text('custom-error','Vuelve a intentarlo.');}
     finally{clearTimeout(timeout);if(token===epoch)$('custom-apply').disabled=false;}
@@ -429,7 +437,7 @@
     }else{text('punctual-headline',enhanced?'Pocos datos':'No concluyente');text('punctual-detail',scoped?'':count(p.eligible)+' estimaciones válidas.');show('punctual-chart',false);show('punctual-sample-status',false)}
     if(v3){
       const haveReference=ad.referencePairs>0;
-      const referenceLink=document.createElement('a');referenceLink.href='frecuencias.html';referenceLink.textContent='Frecuencias de referencia';
+      const referenceLink=document.createElement('a');referenceLink.href=frequencyReference(current.frequencyReference).page;referenceLink.textContent='Frecuencias de referencia';
       $('frequency-reference-note').replaceChildren(referenceLink);show('frequency-reference-note',true);
       const old=ad.referenceKinds.last_known_historical||0,recent=ad.referenceKinds.recent_published||0;
       const years=[old?count(old)+' de 2020':'',recent?count(recent)+' de 2026':''].filter(Boolean).join(' y ');
