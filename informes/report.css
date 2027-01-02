@@ -117,3 +117,27 @@ footer p{margin:10px 0}
 .occupancy-chart li span{font-size:clamp(12px,2.5vw,16px)}
 /* Keep the shorter editorial heading on one line at mobile sizes. */
 @media(max-width:430px){h1{font-size:clamp(32px,10.1vw,40px)}}
+
+/* Compact calendar window selection; actual coverage stays visibly distinct. */
+.report-period .period-control{display:grid;grid-template-columns:58px minmax(0,1fr);align-items:center;gap:8px}
+.report-period .period-control select{width:100%;min-width:0}
+#day-control{margin-top:8px}
+.period-range{font-size:.84em;color:var(--muted);line-height:1.35;margin:8px 0 0}
+.period-range:empty,#report-status:empty{display:none}
+.report-period #fixture-label{display:block;width:max-content;max-width:100%;margin-top:8px}
+@media(min-width:650px){.report-period .period-control{grid-template-columns:76px minmax(220px,400px)}}
+
+/* The selected period carries its exact dates, leaving one coverage line. */
+.report-period .window-control{display:block}
+#window-select{width:100%;font-weight:700}
+#custom-control{margin-top:12px}
+.custom-dates{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.custom-dates label{display:flex;flex-direction:column;gap:4px;min-width:0;font-size:.84em;color:var(--muted)}
+.custom-dates input{font:inherit;font-size:clamp(14px,3.8vw,17px);color:var(--ink);background:var(--paper);border:1px solid #9aaba7;border-radius:6px;min-width:0;width:100%;min-height:44px;padding:7px 8px;appearance:auto}
+.custom-dates input:focus-visible,#custom-apply:focus-visible{outline:3px solid #9c6900;outline-offset:3px}
+#custom-apply{font:inherit;font-size:.86em;font-weight:700;min-height:44px;border:1px solid var(--green);border-radius:6px;color:var(--green);background:transparent;padding:7px 14px;margin-top:8px}
+#custom-apply:disabled{opacity:.5}
+#custom-error{margin:6px 0 0;font-size:.8em;color:var(--coral)}
+#custom-error:empty{display:none}
+
+@media(max-width:350px){#window-select{font-size:15px;padding-left:9px;padding-right:26px}}

@@ -4,6 +4,10 @@
   const ID = /^[a-f0-9]{64}$/;
   const FILE = /^periods\/(daily|weekly|monthly)-(\d{4}-\d{2}-\d{2})-(\d{4}-\d{2}-\d{2})-([a-f0-9]{64})\.json$/;
   const KINDS = {daily: 1, weekly: 2, monthly: 3};
+  const WINDOW_FILE = /^ranges\/(last7|last30|last6months|lastYear)-(\d{4}-\d{2}-\d{2})-(\d{4}-\d{2}-\d{2})-([a-f0-9]{64})\.json$/;
+  const WINDOW_KINDS = new Set(['last7','last30','last6months','lastYear']);
+  const RANGE_KINDS = new Set([...WINDOW_KINDS,'custom']);
+  const WINDOW_LABELS = {last7:'Últimos 7 días',last30:'Últimos 30 días',last6months:'Últimos 6 meses',lastYear:'Último año'};
   const MIN_SAMPLE = 30;
   const SAMPLE_START = '2027-01-01';
   const BANDS = ['00–05','05–10','10–16','16–21','21–24'];
@@ -21,6 +25,7 @@
   const text = (id, value) => { $(id).textContent = String(value); };
   const show = (id, yes) => { if ($(id)) $(id).hidden = !yes; };
   const scoped = Boolean($('occupancy-bar'));
+  const temporal = Boolean($('window-select'));
   const int = n => Number.isSafeInteger(n) && n >= 0;
   const ratio = n => typeof n === 'number' && Number.isFinite(n) && n >= 0 && n <= 1;
   const str = (v, max = 300) => typeof v === 'string' && v.length > 0 && v.length <= max;
@@ -29,7 +34,8 @@
   const percent = v => new Intl.NumberFormat('es-ES',{style:'percent',maximumFractionDigits:0}).format(v);
   const dayFormat = new Intl.DateTimeFormat('es-ES',{timeZone:'UTC',day:'numeric',month:'long',year:'numeric'});
   const monthFormat = new Intl.DateTimeFormat('es-ES',{timeZone:'UTC',month:'long',year:'numeric'});
-  let current = null, entries = [], epoch = 0, controller;
+  const shortFormat = new Intl.DateTimeFormat('es-ES',{timeZone:'UTC',day:'numeric',month:'short',year:'numeric'});
+  let current = null, entries = [], windows = {}, windowError = false, windowAsOf = null, customReady = false, epoch = 0, controller;
   const check = (v, msg = 'Datos no válidos') => { if (!v) throw new Error(msg); };
   function parseDate(s) {
     check(/^\d{4}-\d{2}-\d{2}$/.test(s));
@@ -52,6 +58,64 @@
     if(p.kind==='monthly')check(start.getUTCDate()===1 && start.getUTCMonth()===end.getUTCMonth() && start.getUTCFullYear()===end.getUTCFullYear() && new Date(end.getTime()+86400000).getUTCDate()===1);
     return p;
   }
+  const isoDate = d => d.toISOString().slice(0,10);
+  const daysFrom = (d,n) => new Date(parseDate(d).getTime()+n*86400000);
+  function subtractMonths(day,n){
+    const d=parseDate(day),saved=d.getUTCDate();d.setUTCDate(1);d.setUTCMonth(d.getUTCMonth()-n);
+    const last=new Date(Date.UTC(d.getUTCFullYear(),d.getUTCMonth()+1,0)).getUTCDate();
+    d.setUTCDate(Math.min(saved,last));return isoDate(d);
+  }
+  function expectedRange(kind,asOf){
+    check(WINDOW_KINDS.has(kind));const end=isoDate(daysFrom(asOf,-1));
+    const start=kind==='last6months'?subtractMonths(asOf,6):kind==='lastYear'?subtractMonths(asOf,12):isoDate(daysFrom(end,kind==='last7'?-6:-29));
+    return {start,end,expectedDays:(parseDate(end)-parseDate(start))/86400000+1};
+  }
+  function customExpected(start,end,asOf){
+    parseDate(start);parseDate(end);const min=customMin(asOf),max=isoDate(daysFrom(asOf,-1));
+    const expectedDays=(parseDate(end)-parseDate(start))/86400000+1;
+    check(start>=min&&end<=max&&expectedDays>=1&&expectedDays<=366,'Elige fechas cerradas dentro del último año.');
+    return {start,end,expectedDays};
+  }
+  const customMin=asOf=>[SAMPLE_START,subtractMonths(asOf,12)].sort()[1];
+  function windowPeriod(p,asOf,requested){
+    check(obj(p)&&RANGE_KINDS.has(p.kind));const expected=p.kind==='custom'?requested:expectedRange(p.kind,asOf);check(expected);
+    check(p.start===expected.start&&p.end===expected.end&&p.expectedDays===expected.expectedDays&&p.expectedDays>=1&&p.expectedDays<=366);
+    check(fixture||p.end<todayMadrid());
+    check(Array.isArray(p.availableDays)&&Array.isArray(p.missingDays)&&int(p.completeDays)&&p.completeDays===p.availableDays.length&&typeof p.complete==='boolean'&&p.complete===(p.completeDays===p.expectedDays)&&p.completeDays+p.missingDays.length===p.expectedDays);
+    const available=new Set(p.availableDays);check(available.size===p.availableDays.length&&p.availableDays.every((d,i)=>d>=SAMPLE_START&&d>=p.start&&d<=p.end&&isoDate(parseDate(d))===d&&(!i||p.availableDays[i-1]<d)));
+    const missing=[];for(let i=0;i<p.expectedDays;i++){const d=isoDate(daysFrom(p.start,i));if(!available.has(d))missing.push(d)}
+    check(JSON.stringify(missing)===JSON.stringify(p.missingDays));
+    return p;
+  }
+  function rangeLabel(p){
+    const fmt=d=>shortFormat.format(parseDate(d)).replace(/\./g,'');
+    if(p.start===p.end)return fmt(p.start);
+    return fmt(p.start)+' – '+fmt(p.end);
+  }
+  function shortRange(p){
+    const format=new Intl.DateTimeFormat('es-ES',{timeZone:'UTC',day:'numeric',month:'short'}),cross=p.start.slice(0,4)!==p.end.slice(0,4);
+    const short=d=>format.format(parseDate(d)).replace(/\./g,'')+(cross?' '+d.slice(2,4):'');
+    return p.start===p.end?short(p.start):short(p.start)+'–'+short(p.end);
+  }
+  function describeRange(p){
+    const dates=p.availableDays;
+    const message=count(p.completeDays)+' de '+count(p.expectedDays)+(p.expectedDays===1?' día':' días')+' con datos';
+    const bounds=dates.length?'; '+(dates.length===1?'datos: ':'datos entre ')+rangeLabel({start:dates[0],end:dates[dates.length-1]}):'';
+    const el=$('period-range');text('period-range',message);el.title=rangeLabel(p)+' · '+message+bounds;
+    el.setAttribute('aria-label',el.title);
+  }
+  function clearRange(){
+    if(!temporal)return;const el=$('period-range');text('period-range','');el.removeAttribute('title');el.removeAttribute('aria-label');
+  }
+  function activeAsOf(){return fixture&&windowAsOf?windowAsOf:todayMadrid();}
+  function populateWindows(){
+    if(!temporal)return;
+    const control=$('window-select'),prior=control.value,asOf=activeAsOf();
+    const opts=[...WINDOW_KINDS].map(k=>{const p=expectedRange(k,asOf),o=new Option((k==='last6months'?'6 meses':k==='lastYear'?'1 año':WINDOW_LABELS[k])+' · '+shortRange(p),k);o.title=WINDOW_LABELS[k]+' · '+rangeLabel(p);return o;});
+    opts.push(new Option('Un día…','daily'));
+    if(customReady&&$('custom-control'))opts.push(new Option('Rango personalizado…','custom'));
+    control.replaceChildren(...opts);control.value=opts.some(o=>o.value===prior)?prior:'last7';
+  }
   const keyOf = p => [p.kind,p.start,p.end].join('-');
   function label(p) {
     if(p.kind==='monthly')return monthFormat.format(parseDate(p.start));
@@ -61,16 +125,31 @@
   function manifest(m) {
     check(obj(m)&&m.schemaVersion===1&&int(m.generation)&&obj(m.periods));
     const list=Object.entries(m.periods);check(list.length<=500 && (m.generation>0 || !list.length));
-    return list.map(([key,e])=>{
+    const periods=list.map(([key,e])=>{
       check(obj(e)&&typeof e.file==='string'&&ID.test(e.sha256||''));
       const match=FILE.exec(e.file);check(match);
       const p=period(e.period);check(keyOf(p)===key&&match[1]===p.kind&&match[2]===p.start&&match[3]===p.end&&match[4]===e.sha256);
       const url=new URL(e.file,base);check(url.origin===base.origin&&url.pathname===base.pathname+e.file&&!url.search&&!url.hash);
       return {key,p,url,digest:e.sha256};
     }).sort((a,b)=>b.p.end.localeCompare(a.p.end)||KINDS[b.p.kind]-KINDS[a.p.kind]);
+    windows={};windowError=false;windowAsOf=null;customReady=false;
+    if(temporal&&m.windows!==undefined){
+      try{
+        const w=m.windows;check(obj(w)&&obj(w.periods)&&ID.test(w.inputDigest||''));const asOf=isoDate(parseDate(w.asOf));
+        check(fixture||asOf<=todayMadrid());check(w.customRange===undefined||typeof w.customRange==='boolean');
+        const result={};for(const [kind,e] of Object.entries(w.periods)){
+          check(WINDOW_KINDS.has(kind)&&obj(e)&&typeof e.file==='string'&&ID.test(e.sha256||''));
+          const match=WINDOW_FILE.exec(e.file),p=windowPeriod(e.period,asOf);check(match&&kind===p.kind&&kind===match[1]&&p.start===match[2]&&p.end===match[3]&&e.sha256===match[4]);
+          const url=new URL(e.file,base);check(url.origin===base.origin&&url.pathname===base.pathname+e.file&&!url.search&&!url.hash);
+          result[kind]={key:kind,p,url,digest:e.sha256,asOf};
+        }
+        windows=result;windowAsOf=asOf;customReady=w.customRange===true;
+      }catch(e){windowError=true;}
+    }
+    return periods;
   }
   const equalRatio=(v,n,d)=>d===0?v===null:ratio(v)&&Math.abs(v-n/d)<.000002;
-  function metrics(m) {
+  function metrics(m,pd) {
     check(obj(m)&&obj(m.quality)&&obj(m.punctuality)&&obj(m.headway));
     const q=m.quality,p=m.punctuality,h=m.headway;
     for(const k of ['scheduled','direct','nearArrival','missing','cancelled','skipped','noData','stale','implausible','invalidProvenance','cadenceCompleteDays','maxReceiptGapSeconds'])check(int(q[k]));
@@ -78,12 +157,12 @@
     check(equalRatio(q.directCoverage,q.direct,q.scheduled)&&equalRatio(q.nearArrivalCoverage,q.nearArrival,q.scheduled));
     for(const k of ['early','onTime','late','late5','late10','eligible'])check(int(p[k]));
     check(p.eligible===q.nearArrival&&p.early+p.onTime+p.late===p.eligible&&p.late10<=p.late5&&p.late5<=p.late&&equalRatio(p.coverage,p.eligible,q.scheduled));
-    check(typeof p.reliable==='boolean'&&(!p.reliable||(p.eligible>=30&&p.coverage>=.8)));
+    check(typeof p.reliable==='boolean'&&(!p.reliable||(p.eligible>=30&&p.coverage>=.8&&(!pd||pd.complete))));
     for(const k of ['early','onTime','late','late5','late10'])
       check(p.reliable?equalRatio(p[k+'Ratio'],p[k],p.eligible):p[k+'Ratio']===null);
     for(const k of ['plannedPairs','usablePairs','above20pct','orderConflict','duplicatePlanned'])check(int(h[k]));
     check(h.above20pct<=h.usablePairs&&h.usablePairs<=h.plannedPairs&&equalRatio(h.coverage,h.usablePairs,h.plannedPairs));
-    check(typeof h.reliable==='boolean'&&(!h.reliable||(h.usablePairs>=30&&h.coverage>=.8)));
+    check(typeof h.reliable==='boolean'&&(!h.reliable||(h.usablePairs>=30&&h.coverage>=.8&&(!pd||pd.complete))));
     check(h.reliable?equalRatio(h.above20pctRatio,h.above20pct,h.usablePairs):h.above20pctRatio===null);
     for(const k of ['p90GapUpperSec','p90PlannedUpperSec'])check(h[k]===null || h.reliable&&int(h[k])&&h[k]>=60&&h[k]<=10800&&h[k]%60===0);
     const o=m.occupancy;
@@ -98,21 +177,24 @@
   function artifact(a,e) {
     check(obj(a)&&a.schemaVersion===1&&a.methodologyVersion==='v1'&&(!a.testOnly||fixture));
     check(obj(a.source)&&a.source.kind==='official_GTFS_RT_forecasts'&&ID.test(a.source.inputDigest||''));
-    const p=period(a.period);check(keyOf(p)===keyOf(e.p)&&p.expectedDays===e.p.expectedDays&&p.completeDays===e.p.completeDays);
-    metrics(a.totals);check(obj(a.quality)&&Object.entries(a.totals.quality).every(([k,v])=>a.quality[k]===v));
+    const window=RANGE_KINDS.has(e.p.kind),custom=e.p.kind==='custom',p=window?windowPeriod(a.period,e.asOf,custom?e.p:undefined):period(a.period);check(keyOf(p)===keyOf(e.p)&&p.expectedDays===e.p.expectedDays);
+    if(custom)check(a.source.inputDigest===e.inputDigest);
+    else{check(p.completeDays===e.p.completeDays&&p.complete===e.p.complete);if(window)check(JSON.stringify(p.availableDays)===JSON.stringify(e.p.availableDays)&&JSON.stringify(p.missingDays)===JSON.stringify(e.p.missingDays));}
+    metrics(a.totals,window?p:undefined);check(obj(a.quality)&&Object.entries(a.totals.quality).every(([k,v])=>a.quality[k]===v));
     check(obj(a.groups)&&Array.isArray(a.groups.lines)&&a.groups.lines.length<=300&&Array.isArray(a.groups.directions)&&a.groups.directions.length<=1000);
     let ids=new Set();
-    for(const l of a.groups.lines){metrics(l);check(str(l.id)&&str(l.code,80)&&str(l.label)&&!ids.has(l.id));ids.add(l.id);if(l.color!==undefined)check(/^#[a-fA-F0-9]{6}$/.test(l.color))}
+    for(const l of a.groups.lines){metrics(l,window?p:undefined);check(str(l.id)&&str(l.code,80)&&str(l.label)&&!ids.has(l.id));ids.add(l.id);if(l.color!==undefined)check(/^#[a-fA-F0-9]{6}$/.test(l.color))}
     const directions=new Set();
-    for(const d of a.groups.directions){metrics(d);check(ids.has(d.routeId)&&str(d.headsign));const k=JSON.stringify([d.routeId,d.headsign]);check(!directions.has(k));directions.add(k)}
+    for(const d of a.groups.directions){metrics(d,window?p:undefined);check(ids.has(d.routeId)&&str(d.headsign));const k=JSON.stringify([d.routeId,d.headsign]);check(!directions.has(k));directions.add(k)}
     check(Array.isArray(a.groups.timeBands)&&a.groups.timeBands.length<=BANDS.length);
     const bands=new Set();
-    for(const b of a.groups.timeBands){metrics(b);check(BANDS.includes(b.band)&&!bands.has(b.band));bands.add(b.band)}
+    for(const b of a.groups.timeBands){metrics(b,window?p:undefined);check(BANDS.includes(b.band)&&!bands.has(b.band));bands.add(b.band)}
+    if(window){for(const m of [a.totals,...a.groups.lines,...a.groups.directions,...a.groups.timeBands])check(m.quality.cadenceCompleteDays<=p.completeDays&&(!p.completeDays?m.quality.scheduled===0:true));if(!p.completeDays)check(!a.groups.lines.length&&!a.groups.directions.length&&!a.groups.timeBands.length);}
     return a;
   }
-  async function load(url,signal,maxBytes,cache) {
+  async function load(url,signal,maxBytes,cache,onResponse) {
     const response=await fetch(url,{signal,credentials:'omit',cache,redirect:'error',referrerPolicy:'no-referrer'});
-    check(response.ok&&response.url===url.href,'No se pudo cargar el archivo');
+    check(response.ok&&response.url===url.href,'No se pudo cargar el archivo');if(onResponse)onResponse(response);
     const declared=Number(response.headers.get('content-length'));check(!declared||declared<=maxBytes);
     if(!response.body){const bytes=new Uint8Array(await response.arrayBuffer());check(bytes.length<=maxBytes);return bytes}
     const reader=response.body.getReader(), chunks=[];let total=0;
@@ -124,29 +206,84 @@
   async function init() {
     const token=++epoch;controller?.abort();controller=new AbortController();const timeout=setTimeout(()=>controller.abort(),10000);
     clear('Cargando informes verificados…');show('retry',false);$('period-select').replaceChildren(new Option('Cargando periodos…'));$('period-select').disabled=true;
+    if(temporal){$('window-select').disabled=true;clearRange();}
     try{
       entries=manifest(json(await load(new URL('manifest.json',base),controller.signal,1024*1024,'no-cache')));if(token!==epoch)return;
-      if(!entries.length){$('period-select').replaceChildren(new Option('Aún no hay periodos'));clear('Todavía no hay informes verificados. Puedes consultar los informes anteriores.');return}
-      $('period-select').replaceChildren(...entries.map(e=>new Option(label(e.p),e.key)));$('period-select').disabled=false;
-      clearTimeout(timeout);await selectPeriod(entries[0].key);
+      const days=temporal?entries.filter(e=>e.p.kind==='daily'):entries;
+      $('period-select').replaceChildren(...(days.length?days.map(e=>new Option(temporal?shortFormat.format(parseDate(e.p.start)).replace(/\./g,''):label(e.p),e.key)):[new Option('Sin días disponibles')]));
+      $('period-select').disabled=!days.length;
+      clearTimeout(timeout);
+      if(temporal){populateWindows();$('window-select').disabled=false;await selectWindow();}
+      else if(days.length)await selectPeriod(days[0].key);
+      else clear('Todavía no hay informes verificados. Puedes consultar los informes anteriores.');
     }catch(e){if(token!==epoch)return;clear('No hemos podido cargar los informes verificados.');$('period-select').replaceChildren(new Option('Informes no disponibles'));show('retry',true)}
     finally{clearTimeout(timeout)}
   }
+  async function selectWindow(){
+    const kind=$('window-select').value;show('day-control',kind==='daily');show('custom-control',kind==='custom');
+    if(kind==='custom'){openCustom();return;}
+    if(kind==='daily'){
+      const key=$('period-select').value;if(entries.some(e=>e.key===key)){await selectPeriod(key);return}
+      ++epoch;controller?.abort();clear('Aún no hay días disponibles.');clearRange();return;
+    }
+    const asOf=activeAsOf(),expected=expectedRange(kind,asOf);
+    if(windows[kind]&&windowAsOf===asOf){await selectPeriod(kind);return}
+    ++epoch;controller?.abort();clear(windowError?'No hemos podido verificar el resumen.':'Resumen pendiente de actualizar. Puedes consultar un día.');clearRange();
+    show('occupancy-section',true);show('retry',true);
+  }
   async function selectPeriod(key) {
-    const entry=entries.find(x=>x.key===key);if(!entry)return;
+    const entry=WINDOW_KINDS.has(key)?windows[key]:entries.find(x=>x.key===key);if(!entry)return;
     const token=++epoch;controller?.abort();controller=new AbortController();const timeout=setTimeout(()=>controller.abort(),10000);clear('Cargando periodo…');show('retry',false);
+    if(temporal)clearRange();
     try{
       const bytes=await load(entry.url,controller.signal,2*1024*1024,'force-cache');
       check(globalThis.crypto?.subtle,'No se pudo verificar el archivo');
       const hash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes))).map(x=>x.toString(16).padStart(2,'0')).join('');check(hash===entry.digest,'El archivo no supera la verificación');
       const a=artifact(json(bytes),entry);if(token!==epoch)return;
-      current=a;show('fixture-label',a.testOnly===true&&fixture);text('report-status',a.testOnly?'Datos simulados para esta prueba local, no son resultados reales.':'Periodo verificado');
-      render(a);
+      displayArtifact(a);
     }catch(e){if(token!==epoch)return;clear('No hemos podido verificar los datos de este periodo.');show('retry',true)}
     finally{clearTimeout(timeout)}
   }
+  function displayArtifact(a){
+    current=a;show('fixture-label',a.testOnly===true&&fixture);
+    const window=RANGE_KINDS.has(a.period.kind);if(temporal){if(window)describeRange(a.period);else clearRange();}
+    text('report-status',a.testOnly?'Datos simulados para esta prueba local, no son resultados reales.':window&&!a.period.completeDays?'Sin datos aún':'Periodo verificado');
+    if(temporal&&!a.testOnly)$('report-status').classList.add('sr-only');
+    if(window&&!a.period.completeDays){show('occupancy-section',true);return}
+    render(a);
+  }
+  function openCustom(){
+    ++epoch;controller?.abort();clear('Elige las fechas.');clearRange();show('retry',false);
+    const start=$('custom-start'),end=$('custom-end'),asOf=activeAsOf(),min=customMin(asOf),max=isoDate(daysFrom(asOf,-1));
+    for(const input of [start,end]){input.min=min;input.max=max;input.disabled=min>max;}
+    $('custom-apply').disabled=min>max;text('custom-error','');
+    if(min>max){text('report-status','Aún no hay días cerrados.');return}
+    if(!start.value||start.value<min||start.value>max)start.value=[min,expectedRange('last7',asOf).start].sort()[1];
+    if(!end.value||end.value<start.value||end.value>max)end.value=max;
+  }
+  function customChanged(){
+    ++epoch;controller?.abort();clear('Elige las fechas y consulta el informe.');clearRange();text('custom-error','');show('retry',false);$('custom-apply').disabled=$('custom-start').disabled||$('custom-end').disabled;
+  }
+  async function applyCustom(){
+    if(!customReady||$('window-select').value!=='custom')return;
+    text('custom-error','');let expected;const asOf=activeAsOf();
+    try{expected=customExpected($('custom-start').value,$('custom-end').value,asOf);}
+    catch(e){customChanged();text('custom-error','Elige fechas cerradas dentro del último año.');return;}
+    const token=++epoch;controller?.abort();controller=new AbortController();const timeout=setTimeout(()=>controller.abort(),15000);
+    clear('Cargando periodo…');clearRange();show('retry',false);$('custom-apply').disabled=true;
+    try{
+      const url=new URL('range',base);url.searchParams.set('start',expected.start);url.searchParams.set('end',expected.end);
+      let digest,inputDigest;
+      const bytes=await load(url,controller.signal,2*1024*1024,'no-store',response=>{digest=response.headers.get('X-Content-SHA256');inputDigest=response.headers.get('X-Input-Digest');check(ID.test(digest||'')&&ID.test(inputDigest||''));});
+      check(globalThis.crypto?.subtle,'No se pudo verificar el archivo');
+      const hash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes))).map(x=>x.toString(16).padStart(2,'0')).join('');check(hash===digest,'El archivo no supera la verificación');
+      const a=artifact(json(bytes),{p:{kind:'custom',...expected},asOf,inputDigest});if(token!==epoch)return;
+      displayArtifact(a);
+    }catch(e){if(token!==epoch)return;clear('No hemos podido verificar los datos de este periodo.');text('custom-error','Vuelve a intentarlo.');}
+    finally{clearTimeout(timeout);if(token===epoch)$('custom-apply').disabled=false;}
+  }
   function clear(status) {
-    current=null;show('fixture-label',false);text('report-status',status);
+    current=null;show('fixture-label',false);$('report-status').classList.remove('sr-only');text('report-status',status);
     text('punctual-headline','Sin datos');show('punctual-chart',false);show('coverage-note',false);
     text('punctual-detail','');
     text('frequency-headline','Sin datos');show('frequency-chart',false);
@@ -235,7 +372,7 @@
     const options=sorted.map(l=>new Option(l.label.startsWith('Línea '+l.code)?l.label:l.code+' · '+l.label,l.id));
     if(scoped)options.unshift(new Option('Todas las líneas',''));
     $('line-select').replaceChildren(...(options.length?options:[new Option('Aún no hay líneas verificadas')]));$('line-select').disabled=!sorted.length;
-    if(!scoped){renderMetrics(a.totals,a.period.start>=SAMPLE_START);if(a.period.start>=SAMPLE_START)renderDistribution(a);}
+    if(!scoped){renderMetrics(a.totals,RANGE_KINDS.has(a.period.kind)||a.period.start>=SAMPLE_START);if(RANGE_KINDS.has(a.period.kind)||a.period.start>=SAMPLE_START)renderDistribution(a);}
     renderLine();
   }
   function renderLine(){
@@ -252,7 +389,7 @@
   }
   function renderScope(m){
     if(!current)return;
-    const enhanced=current.period.start>=SAMPLE_START,selected=m||current.totals;
+    const enhanced=RANGE_KINDS.has(current.period.kind)||current.period.start>=SAMPLE_START,selected=m||current.totals;
     renderMetrics(selected,enhanced);
     // Payload includes only network-wide time bands, never a line×time intersection.
     if(!m&&enhanced)renderDistribution(current);else{show('sample-distribution',false);$('sample-bands').replaceChildren();}
@@ -274,6 +411,8 @@
     text('line-occupancy-detail',m?count(o.knownReceiptSamples)+' de '+count(o.eligibleReceiptSamples)+' lecturas con datos.'+(os?' '+count(os.groups[2].n)+' marcaron lleno o muy lleno.':''):'');
   }
   $('period-select').addEventListener('change',()=>selectPeriod($('period-select').value));
+  $('window-select')?.addEventListener('change',selectWindow);
+  $('custom-start')?.addEventListener('change',customChanged);$('custom-end')?.addEventListener('change',customChanged);$('custom-apply')?.addEventListener('click',applyCustom);
   $('line-select').addEventListener('change',renderLine);$('direction-select').addEventListener('change',renderDirection);
   $('retry').addEventListener('click',init);
   $('method-link')?.addEventListener('click',()=>$('methodology').open=true);

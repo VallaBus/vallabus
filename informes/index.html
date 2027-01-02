@@ -19,8 +19,8 @@
   <meta property="twitter:image" content="https://vallabus.com/informes/dic24/social-preview.png">
   <link rel="icon" type="image/png" href="../favicon.png">
   <link rel="apple-touch-icon" href="../favicon.png">
-  <link rel="stylesheet" href="report.css?v=20270101c">
-  <script defer src="report.js?v=20270101c"></script>
+  <link rel="stylesheet" href="report.css?v=20270102r">
+  <script defer src="report.js?v=20270102r"></script>
 </head>
 <body>
   <header class="masthead">
@@ -31,9 +31,31 @@
     <section class="intro" aria-labelledby="page-title">
       <p class="eyebrow">AUVASA · Valladolid</p>
       <h1 id="page-title">¿Cómo va el bus?</h1>
-      <div class="period-control">
-        <label for="period-select">Periodo</label>
-        <select id="period-select" disabled><option>Aún no hay periodos</option></select>
+      <div class="report-period">
+        <div class="period-control window-control">
+          <label class="sr-only" for="window-select">Periodo</label>
+          <select id="window-select" aria-describedby="period-range" disabled>
+            <option value="last7" selected>Últimos 7 días</option>
+            <option value="last30">Últimos 30 días</option>
+            <option value="last6months">Últimos 6 meses</option>
+            <option value="lastYear">Último año</option>
+            <option value="daily">Un día…</option>
+            <option value="custom">Rango personalizado…</option>
+          </select>
+        </div>
+        <div class="period-control" id="day-control" hidden>
+          <label for="period-select">Fecha</label>
+          <select id="period-select" disabled><option>Sin días disponibles</option></select>
+        </div>
+        <div id="custom-control" hidden>
+          <div class="custom-dates">
+            <label for="custom-start">Desde <input id="custom-start" type="date" required></label>
+            <label for="custom-end">Hasta <input id="custom-end" type="date" required></label>
+          </div>
+          <p id="custom-error" role="status" aria-live="polite"></p>
+          <button id="custom-apply" type="button" disabled>Ver informe</button>
+        </div>
+        <p id="period-range" class="period-range" aria-live="polite"></p>
         <span id="fixture-label" hidden>Datos simulados · prueba local</span>
       </div>
       <p id="report-status" role="status" aria-live="polite">Cargando informe…</p>
