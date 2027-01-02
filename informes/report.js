@@ -422,9 +422,11 @@
     }else{text('punctual-headline',enhanced?'Pocos datos':'No concluyente');text('punctual-detail',scoped?'':count(p.eligible)+' estimaciones válidas.');show('punctual-chart',false);show('punctual-sample-status',false)}
     if(v3){
       const haveReference=ad.referencePairs>0;
-      const old=ad.referenceKinds.last_known_historical>0,recent=ad.referenceKinds.recent_published>0,years=old&&recent?' · referencias de 2020 y 2026':old?' · referencia de 2020':recent?' · referencia de 2026':'';
-      text('frequency-reference-note',haveReference?count(ad.usablePairs)+' de '+count(ad.referencePairs)+' casos con datos'+years:'');show('frequency-reference-note',haveReference);
-      text('frequency-detail',count(ad.candidatePairs)+' casos posibles: '+count(ad.referencePairs)+' con referencia aplicable, '+count(ad.usablePairs)+' con dos predicciones válidas, '+count(ad.unknownReference)+' sin referencia aplicable y '+count(ad.unknownForecast)+' sin datos válidos suficientes.');
+      const referenceLink=document.createElement('a');referenceLink.href='frecuencias.html';referenceLink.textContent='Frecuencias de referencia';
+      $('frequency-reference-note').replaceChildren(referenceLink);show('frequency-reference-note',true);
+      const old=ad.referenceKinds.last_known_historical||0,recent=ad.referenceKinds.recent_published||0;
+      const years=[old?count(old)+' de 2020':'',recent?count(recent)+' de 2026':''].filter(Boolean).join(' y ');
+      text('frequency-detail',count(ad.candidatePairs)+' casos posibles: '+count(ad.referencePairs)+' con referencia aplicable, '+count(ad.usablePairs)+' con dos predicciones válidas, '+count(ad.unknownReference)+' sin referencia aplicable y '+count(ad.unknownForecast)+' sin datos válidos suficientes.'+(years?' Referencias: '+years+'.':''));
       if(hs){
         const n=ad.aboveMax,d=ad.usablePairs,x=n/d*10;
         text('frequency-headline',n===0?'Ninguno por encima':n===d?'Todos por encima':x<.5?'Menos de 1 de cada 10, no':x>=9.5?'Casi todos, no':Math.round(x)+' de cada 10, no');
