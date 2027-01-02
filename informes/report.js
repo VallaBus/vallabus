@@ -39,6 +39,9 @@
   const dayFormat = new Intl.DateTimeFormat('es-ES',{timeZone:'UTC',day:'numeric',month:'long',year:'numeric'});
   const monthFormat = new Intl.DateTimeFormat('es-ES',{timeZone:'UTC',month:'long',year:'numeric'});
   const shortFormat = new Intl.DateTimeFormat('es-ES',{timeZone:'UTC',day:'numeric',month:'short',year:'numeric'});
+  const FREQ_REFERENCE={version:'2027-01-02.1',sha256:'78b66d8ee249673ad3fe2465aa67e7a1a426f5dda15edad7be70ee095f31eccc'};
+  const validFrequencyReference=r=>obj(r)&&Object.keys(r).length===2&&r.version===FREQ_REFERENCE.version&&r.sha256===FREQ_REFERENCE.sha256;
+  const validMethodRef=(entry,method)=>method==='v3'?entry.methodologyVersion==='v3'&&validFrequencyReference(entry.frequencyReference):method==='v2'?entry.methodologyVersion==='v2'&&entry.frequencyReference===undefined:(entry.methodologyVersion===undefined||entry.methodologyVersion==='v1')&&entry.frequencyReference===undefined;
   let current = null, entries = [], windows = {}, windowError = false, windowAsOf = null, customReady = false, epoch = 0, controller, seriesMethod='v1';
   const check = (v, msg = 'Datos no válidos') => { if (!v) throw new Error(msg); };
   function parseDate(s) {
@@ -129,28 +132,28 @@
   function manifest(m) {
     check(obj(m)&&m.schemaVersion===1&&int(m.generation)&&obj(m.periods));
     const nextMethod=m.seriesMethodologyVersion===undefined?'v1':m.seriesMethodologyVersion;
-    check(nextMethod==='v1'&&m.methodologyStart===undefined||nextMethod==='v2'&&m.methodologyStart===SAMPLE_START);
+    check(nextMethod==='v1'&&m.methodologyStart===undefined&&m.frequencyReference===undefined||nextMethod==='v2'&&m.methodologyStart===SAMPLE_START&&m.frequencyReference===undefined||nextMethod==='v3'&&m.methodologyStart===SAMPLE_START&&validFrequencyReference(m.frequencyReference));
     const list=Object.entries(m.periods);check(list.length<=500 && (m.generation>0 || !list.length));
     const periods=list.map(([key,e])=>{
       check(obj(e)&&typeof e.file==='string'&&ID.test(e.sha256||''));
       const match=FILE.exec(e.file);check(match);
       const p=period(e.period);check(keyOf(p)===key&&match[1]===p.kind&&match[2]===p.start&&match[3]===p.end&&match[4]===e.sha256);
       const url=new URL(e.file,base);check(url.origin===base.origin&&url.pathname===base.pathname+e.file&&!url.search&&!url.hash);
-      const method=nextMethod==='v2'&&p.start>=SAMPLE_START?'v2':'v1';
-      check(!(nextMethod==='v2'&&p.start<SAMPLE_START&&p.end>=SAMPLE_START),'Periodo mezcla dos métodos');
-      check(method==='v2'?e.methodologyVersion==='v2':e.methodologyVersion===undefined||e.methodologyVersion==='v1');
+      const method=nextMethod!=='v1'&&p.start>=SAMPLE_START?nextMethod:'v1';
+      check(!(nextMethod!=='v1'&&p.start<SAMPLE_START&&p.end>=SAMPLE_START),'Periodo mezcla dos métodos');
+      check(validMethodRef(e,method));
       return {key,p,url,digest:e.sha256,method};
     }).sort((a,b)=>b.p.end.localeCompare(a.p.end)||KINDS[b.p.kind]-KINDS[a.p.kind]);
     windows={};windowError=false;windowAsOf=null;customReady=false;seriesMethod=nextMethod;
     if(temporal&&m.windows!==undefined){
       try{
-        const w=m.windows;check(obj(w)&&obj(w.periods)&&ID.test(w.inputDigest||''));check(seriesMethod==='v2'?w.methodologyVersion==='v2':w.methodologyVersion===undefined||w.methodologyVersion==='v1');const asOf=isoDate(parseDate(w.asOf));
+        const w=m.windows;check(obj(w)&&obj(w.periods)&&ID.test(w.inputDigest||''));check(validMethodRef(w,seriesMethod));const asOf=isoDate(parseDate(w.asOf));
         check(fixture||asOf<=todayMadrid());check(w.customRange===undefined||typeof w.customRange==='boolean');
         const result={};for(const [kind,e] of Object.entries(w.periods)){
           check(WINDOW_KINDS.has(kind)&&obj(e)&&typeof e.file==='string'&&ID.test(e.sha256||''));
           const match=WINDOW_FILE.exec(e.file),p=windowPeriod(e.period,asOf);check(match&&kind===p.kind&&kind===match[1]&&p.start===match[2]&&p.end===match[3]&&e.sha256===match[4]);
           const url=new URL(e.file,base);check(url.origin===base.origin&&url.pathname===base.pathname+e.file&&!url.search&&!url.hash);
-          check(seriesMethod==='v2'?e.methodologyVersion==='v2':e.methodologyVersion===undefined||e.methodologyVersion==='v1');result[kind]={key:kind,p,url,digest:e.sha256,asOf,method:seriesMethod};
+          check(validMethodRef(e,seriesMethod));result[kind]={key:kind,p,url,digest:e.sha256,asOf,method:seriesMethod};
         }
         windows=result;windowAsOf=asOf;customReady=w.customRange===true;
       }catch(e){windowError=true;}
@@ -158,7 +161,7 @@
     return periods;
   }
   const equalRatio=(v,n,d)=>d===0?v===null:ratio(v)&&Math.abs(v-n/d)<.000002;
-  function metrics(m,pd) {
+  function metrics(m,pd,v3=false) {
     check(obj(m)&&obj(m.quality)&&obj(m.punctuality)&&obj(m.headway));
     const q=m.quality,p=m.punctuality,h=m.headway;
     for(const k of ['scheduled','direct','nearArrival','missing','cancelled','skipped','noData','stale','implausible','invalidProvenance','cadenceCompleteDays','maxReceiptGapSeconds'])check(int(q[k]));
@@ -174,6 +177,15 @@
     check(typeof h.reliable==='boolean'&&(!h.reliable||(h.usablePairs>=30&&h.coverage>=.8&&(!pd||pd.complete))));
     check(h.reliable?equalRatio(h.above20pctRatio,h.above20pct,h.usablePairs):h.above20pctRatio===null);
     for(const k of ['p90GapUpperSec','p90PlannedUpperSec'])check(h[k]===null || h.reliable&&int(h[k])&&h[k]>=60&&h[k]<=10800&&h[k]%60===0);
+    if(v3){
+      const a=m.advertisedHeadway,keys=['candidatePairs','referencePairs','usablePairs','aboveMax','notAboveMax','unknownReference','unknownForecast'];check(obj(a)&&keys.every(k=>int(a[k])));
+      check(a.candidatePairs===a.referencePairs+a.unknownReference&&a.referencePairs===a.usablePairs+a.unknownForecast&&a.usablePairs===a.aboveMax+a.notAboveMax&&equalRatio(a.coverage,a.usablePairs,a.referencePairs)&&equalRatio(a.referenceCoverage,a.referencePairs,a.candidatePairs));
+      check(typeof a.reliable==='boolean'&&(!a.reliable||(a.usablePairs>=30&&a.coverage>=.8&&a.referenceCoverage>=.8&&(!pd||pd.complete)))&& (a.reliable?equalRatio(a.aboveMaxRatio,a.aboveMax,a.usablePairs):a.aboveMaxRatio===null));
+      const reasons=['service_day_not_verified','outside_new_reporting_series','line_direction_stop_scope_not_verified','missing_planned_interval','invalid_planned_interval','intervalo_indeterminado','inicio_especial','fin_especial','temporada_pendiente','seasonal_reference_not_verified','no_published_numeric_band','outside_or_ambiguous_published_band','cross_band_or_time_basis_uncertain','contiendas_scope_not_verified','extended_route_scope_not_verified','market_route_not_verified','historical_reference_not_enabled','duplicate_or_invalid_planned','outside_service_date'];
+      for(const [k,allowed,expected] of [['unknownReferenceReasons',reasons,a.unknownReference],['unknownForecastReasons',['missing_or_invalid_two_forecasts'],a.unknownForecast],['referenceKinds',['recent_published','last_known_historical'],a.referencePairs]]){
+        check(obj(a[k])&&Object.entries(a[k]).every(([key,v])=>allowed.includes(key)&&int(v))&&Object.values(a[k]).reduce((sum,v)=>sum+v,0)===expected);
+      }
+    }else check(m.advertisedHeadway===undefined);
     const o=m.occupancy;
     check(obj(o)&&int(o.eligibleReceiptSamples)&&int(o.knownReceiptSamples)&&int(o.conflicts)&&o.knownReceiptSamples+o.conflicts<=o.eligibleReceiptSamples&&o.eligibleReceiptSamples<=p.eligible&&equalRatio(o.availability,o.knownReceiptSamples,o.eligibleReceiptSamples)&&o.saturationPublishable===false&&obj(o.knownStates));
     for(const [key,n] of Object.entries(o.knownStates))check(OCCUPANCY_STATES.includes(key)&&int(n));
@@ -185,22 +197,23 @@
   }
   function artifact(a,e) {
     check(obj(a)&&a.schemaVersion===1&&a.methodologyVersion===e.method&&(!a.testOnly||fixture));
-    const md=a.methodology,v2=a.methodologyVersion==='v2';
+    const md=a.methodology,v3=a.methodologyVersion==='v3',v2=a.methodologyVersion!=='v1';
     check(obj(md)&&JSON.stringify(md.leadSeconds)==='[0,120]'&&md.unit==='scheduled_stop_passes'&&md.arrival==='last_direct_forecast_not_confirmed'&&md.outlierAbsSeconds===7200&&md.minimumSample===30&&md.minimumCoverage===.8&&md.headway==='consecutive_scheduled_same_exact_path_stop_sequence_day_both_forecasts'&&md.headwayHistogramBinSeconds===60&&md.headwayOverflowAboveSeconds===10800&&md.occupancy==='same_trip_receipt_deduplicated_not_vehicle_segment_measurement'&&md.timeBand==='scheduled_local_Madrid_time_later_pass_for_interval');
     check(v2?JSON.stringify(md.onTimeSeconds)==='[-60,180]'&&md.onTimeLowerInclusive===true&&md.onTimeUpperInclusive===false&&$('punctual-explanation')&&$('punctual-method'):JSON.stringify(md.onTimeSeconds)==='[-120,120]'&&md.onTimeLowerInclusive===undefined&&md.onTimeUpperInclusive===undefined);
+    check(v3?validFrequencyReference(a.frequencyReference)&&validFrequencyReference(md.advertisedFrequencyReference)&&md.advertisedHeadway==='positive_consecutive_direct_forecast_gap_above_published_max_same_service_day_same_band_prefix_compatible_boarding_stream'&&md.advertisedScope==='municipal_calendar_and_dated_operator_exceptions_no_ambiguous_tram_no_terminal_only'&&$('frequency-reference-note')&&$('frequency-method-title')&&$('frequency-method')&&$('frequency-table-link'):a.frequencyReference===undefined&&md.advertisedFrequencyReference===undefined&&md.advertisedHeadway===undefined&&md.advertisedScope===undefined);
     check(obj(a.source)&&a.source.kind==='official_GTFS_RT_forecasts'&&ID.test(a.source.inputDigest||''));
     const window=RANGE_KINDS.has(e.p.kind),custom=e.p.kind==='custom',p=window?windowPeriod(a.period,e.asOf,custom?e.p:undefined):period(a.period);check(keyOf(p)===keyOf(e.p)&&p.expectedDays===e.p.expectedDays);
     if(custom)check(a.source.inputDigest===e.inputDigest);
     else{check(p.completeDays===e.p.completeDays&&p.complete===e.p.complete);if(window)check(JSON.stringify(p.availableDays)===JSON.stringify(e.p.availableDays)&&JSON.stringify(p.missingDays)===JSON.stringify(e.p.missingDays));}
-    metrics(a.totals,window?p:undefined);check(obj(a.quality)&&Object.entries(a.totals.quality).every(([k,v])=>a.quality[k]===v));
+    metrics(a.totals,window?p:undefined,v3);check(obj(a.quality)&&Object.entries(a.totals.quality).every(([k,v])=>a.quality[k]===v));
     check(obj(a.groups)&&Array.isArray(a.groups.lines)&&a.groups.lines.length<=300&&Array.isArray(a.groups.directions)&&a.groups.directions.length<=1000);
     let ids=new Set();
-    for(const l of a.groups.lines){metrics(l,window?p:undefined);check(str(l.id)&&str(l.code,80)&&str(l.label)&&!ids.has(l.id));ids.add(l.id);if(l.color!==undefined)check(/^#[a-fA-F0-9]{6}$/.test(l.color))}
+    for(const l of a.groups.lines){metrics(l,window?p:undefined,v3);check(str(l.id)&&str(l.code,80)&&str(l.label)&&!ids.has(l.id));ids.add(l.id);if(l.color!==undefined)check(/^#[a-fA-F0-9]{6}$/.test(l.color))}
     const directions=new Set();
-    for(const d of a.groups.directions){metrics(d,window?p:undefined);check(ids.has(d.routeId)&&str(d.headsign));const k=JSON.stringify([d.routeId,d.headsign]);check(!directions.has(k));directions.add(k)}
+    for(const d of a.groups.directions){metrics(d,window?p:undefined,v3);check(ids.has(d.routeId)&&str(d.headsign));const k=JSON.stringify([d.routeId,d.headsign]);check(!directions.has(k));directions.add(k)}
     check(Array.isArray(a.groups.timeBands)&&a.groups.timeBands.length<=BANDS.length);
     const bands=new Set();
-    for(const b of a.groups.timeBands){metrics(b,window?p:undefined);check(BANDS.includes(b.band)&&!bands.has(b.band));bands.add(b.band)}
+    for(const b of a.groups.timeBands){metrics(b,window?p:undefined,v3);check(BANDS.includes(b.band)&&!bands.has(b.band));bands.add(b.band)}
     if(window){for(const m of [a.totals,...a.groups.lines,...a.groups.directions,...a.groups.timeBands])check(m.quality.cadenceCompleteDays<=p.completeDays&&(!p.completeDays?m.quality.scheduled===0:true));if(!p.completeDays)check(!a.groups.lines.length&&!a.groups.directions.length&&!a.groups.timeBands.length);}
     return a;
   }
@@ -259,8 +272,9 @@
   function displayArtifact(a){
     current=a;
     if($('punctual-method')){
-      text('punctual-method',a.methodologyVersion==='v2'?'Hasta 1 minuto antes o menos de 3 minutos después del horario.':'Hasta 2 minutos antes o después del horario.');show('punctual-method',true);
+      text('punctual-method',a.methodologyVersion!=='v1'?'Hasta 1 minuto antes o menos de 3 minutos después del horario.':'Hasta 2 minutos antes o después del horario.');show('punctual-method',true);
     }
+    if($('frequency-method-title')){const v3=a.methodologyVersion==='v3';text('frequency-title',v3?'¿Cumplen la frecuencia anunciada?':'¿Pasan con menos frecuencia?');text('frequency-method-title',v3?'¿Cómo se comprueba la frecuencia?':'¿Cuándo pasan con menos frecuencia?');text('frequency-method',v3?'Contamos si el tiempo estimado entre dos buses del mismo tramo supera el último máximo publicado para ese horario. Sin referencia o predicción, no cuenta.':'Cuando el tiempo entre dos buses supera en más de un 20 % el previsto. Si deben pasar cada 6 min, contamos más de 7 min y 12 s.');show('frequency-table-link',v3);}
     show('fixture-label',a.testOnly===true&&fixture);
     const window=RANGE_KINDS.has(a.period.kind);if(temporal){if(window)describeRange(a.period);else clearRange();}
     text('report-status',a.testOnly?'Datos simulados para esta prueba local, no son resultados reales.':window&&!a.period.completeDays?'Sin datos aún':'Periodo verificado');
@@ -299,7 +313,7 @@
     finally{clearTimeout(timeout);if(token===epoch)$('custom-apply').disabled=false;}
   }
   function clear(status) {
-    current=null;show('punctual-explanation',false);show('punctual-method',false);if($('punctual-explanation'))text('punctual-explanation','');if($('punctual-method'))text('punctual-method','');show('prediction-note',false);show('metric-coverage',false);show('fixture-label',false);$('report-status').classList.remove('sr-only');text('report-status',status);
+    current=null;show('frequency-reference-note',false);show('frequency-table-link',false);if($('frequency-reference-note'))text('frequency-reference-note','');show('punctual-explanation',false);show('punctual-method',false);if($('punctual-explanation'))text('punctual-explanation','');if($('punctual-method'))text('punctual-method','');show('prediction-note',false);show('metric-coverage',false);show('fixture-label',false);$('report-status').classList.remove('sr-only');text('report-status',status);
     text('punctual-headline','Sin datos');show('punctual-chart',false);show('coverage-note',false);
     text('punctual-detail','');
     text('frequency-headline','Sin datos');show('frequency-chart',false);
@@ -358,10 +372,10 @@
     text('occupancy-detail','No cubren todo el recorrido.');
   }
   function renderDistribution(a){
-    const tbody=$('sample-bands');tbody.replaceChildren();
+    const tbody=$('sample-bands');tbody.replaceChildren();const v3=a.methodologyVersion==='v3';
     for(const b of [...a.groups.timeBands].sort((a,b)=>BANDS.indexOf(a.band)-BANDS.indexOf(b.band))){
       const tr=document.createElement('tr');
-      for(const [i,v] of (citizen?[b.band,baseCount(b.punctuality.eligible,b.quality.scheduled),baseCount(b.headway.usablePairs,b.headway.plannedPairs)]:[b.band,baseCount(b.punctuality.eligible,b.quality.scheduled),baseCount(b.headway.usablePairs,b.headway.plannedPairs),baseCount(b.occupancy.knownReceiptSamples,b.occupancy.eligibleReceiptSamples)]).entries()){
+      for(const [i,v] of (citizen?[b.band,baseCount(b.punctuality.eligible,b.quality.scheduled),v3?baseCount(b.advertisedHeadway.usablePairs,b.advertisedHeadway.referencePairs):baseCount(b.headway.usablePairs,b.headway.plannedPairs)]:[b.band,baseCount(b.punctuality.eligible,b.quality.scheduled),baseCount(b.headway.usablePairs,b.headway.plannedPairs),baseCount(b.occupancy.knownReceiptSamples,b.occupancy.eligibleReceiptSamples)]).entries()){
         const cell=document.createElement(i===0?'th':'td');if(i===0)cell.scope='row';cell.textContent=v;tr.append(cell);
       }
       tbody.append(tr);
@@ -388,10 +402,10 @@
     return Math.round(scaled)+' de cada 10 veces';
   }
   function renderMetrics(m,enhanced){
-    const p=m.punctuality,h=m.headway,q=m.quality;
-    const ps=p.reliable||enhanced?punctualSample(p):null,hs=h.reliable||enhanced?frequencySample(h):null;
-    if($('punctual-explanation')){text('punctual-explanation',current?.methodologyVersion==='v2'?'A tiempo: hasta 1 min antes, menos de 3 min de retraso.':'A tiempo: hasta 2 min antes o después del horario.');show('punctual-explanation',!!ps);}
-    if(citizen){text('prediction-note',p.reliable&&h.reliable?'Según las predicciones de AUVASA':'Predicciones de AUVASA · datos parciales');show('prediction-note',true);}
+    const p=m.punctuality,h=m.headway,q=m.quality,v3=current?.methodologyVersion==='v3',ad=v3?m.advertisedHeadway:null;
+    const ps=p.reliable||enhanced?punctualSample(p):null,hs=v3?(ad.usablePairs>=MIN_SAMPLE?{share:ad.aboveMax/ad.usablePairs,reliable:ad.reliable}:null):(h.reliable||enhanced?frequencySample(h):null);
+    if($('punctual-explanation')){text('punctual-explanation',current?.methodologyVersion!=='v1'?'A tiempo: hasta 1 min antes, menos de 3 min de retraso.':'A tiempo: hasta 2 min antes o después del horario.');show('punctual-explanation',!!ps);}
+    if(citizen){text('prediction-note',p.reliable&&(v3?ad.reliable&&ad.coverage===1&&ad.referenceCoverage===1:h.reliable)?'Según las predicciones de AUVASA':'Predicciones de AUVASA · datos parciales');show('prediction-note',true);}
     if(tenLayout){
       show('metric-coverage',true);
       text('source-coverage',count(q.direct)+' de '+count(q.scheduled)+' pasos previstos tenían predicción directa ('+cover(q.direct,q.scheduled)+').');
@@ -406,6 +420,22 @@
       text('punctual-sample-status','Muestra parcial, no todo el servicio.');
       text('punctual-detail',scoped?'':count(p.late5)+' estimaciones con 5 min o más de retraso.');
     }else{text('punctual-headline',enhanced?'Pocos datos':'No concluyente');text('punctual-detail',scoped?'':count(p.eligible)+' estimaciones válidas.');show('punctual-chart',false);show('punctual-sample-status',false)}
+    if(v3){
+      const haveReference=ad.referencePairs>0;
+      const old=ad.referenceKinds.last_known_historical>0,recent=ad.referenceKinds.recent_published>0,years=old&&recent?' · referencias de 2020 y 2026':old?' · referencia de 2020':recent?' · referencia de 2026':'';
+      text('frequency-reference-note',haveReference?count(ad.usablePairs)+' de '+count(ad.referencePairs)+' casos con datos'+years:'');show('frequency-reference-note',haveReference);
+      text('frequency-detail',count(ad.candidatePairs)+' casos posibles: '+count(ad.referencePairs)+' con referencia aplicable, '+count(ad.usablePairs)+' con dos predicciones válidas, '+count(ad.unknownReference)+' sin referencia aplicable y '+count(ad.unknownForecast)+' sin datos válidos suficientes.');
+      if(hs){
+        const n=ad.aboveMax,d=ad.usablePairs,x=n/d*10;
+        text('frequency-headline',n===0?'Ninguno por encima':n===d?'Todos por encima':x<.5?'Menos de 1 de cada 10, no':x>=9.5?'Casi todos, no':Math.round(x)+' de cada 10, no');
+        const long=Math.round(hs.share*100);
+        text('interval-ok-label',(hs.share>0&&hs.share<.01?'>99 %':hs.share<1&&hs.share>.99?'<1 %':(100-long)+' %')+' resto');
+        text('interval-long-label',(hs.share>0&&hs.share<.01?'<1 %':hs.share<1&&hs.share>.99?'>99 %':long+' %')+' más tiempo del anunciado');
+        $('interval-ok').style.width=((1-hs.share)*100)+'%';$('interval-long').style.width=(hs.share*100)+'%';show('frequency-chart',true);
+      }else{text('frequency-headline',!ad.candidatePairs?'Sin datos':!haveReference?'Sin referencia aplicable':'Datos insuficientes');show('frequency-chart',false);}
+      show('frequency-sample-status',false);
+    }else{
+      show('frequency-reference-note',false);
     if(hs){
       text('frequency-headline',tenLayout?frequencyHeadline(h.above20pct,h.usablePairs):citizen?percent(hs.share)+' demasiado separados':percent(hs.share)+' de intervalos demasiado largos'+(hs.reliable?'':' · muestra'));
       if(tenLayout){
@@ -417,6 +447,7 @@
       show('frequency-sample-status',!scoped&&!hs.reliable);text('frequency-sample-status','Muestra parcial, no todo el servicio.');
       text('frequency-detail',tenLayout?count(h.usablePairs)+' de '+count(h.plannedPairs)+' comparaciones entre pasos consecutivos previstos pudieron hacerse ('+cover(h.usablePairs,h.plannedPairs)+').':citizen?count(h.usablePairs)+' de '+count(h.plannedPairs)+' comparaciones con datos':count(h.usablePairs)+' de '+count(h.plannedPairs)+' intervalos estimados · '+cover(h.usablePairs,h.plannedPairs)+(scoped&&!hs.reliable?' · muestra parcial':''));
     }else{text('frequency-headline',enhanced?'Pocos datos':'No concluyente');text('frequency-detail',tenLayout?count(h.usablePairs)+' de '+count(h.plannedPairs)+' comparaciones entre pasos consecutivos previstos pudieron hacerse ('+cover(h.usablePairs,h.plannedPairs)+').':citizen?count(h.usablePairs)+' de '+count(h.plannedPairs)+' comparaciones con datos':count(h.usablePairs)+' de '+count(h.plannedPairs)+' intervalos comparables · '+cover(h.usablePairs,h.plannedPairs));show('frequency-chart',false);show('frequency-sample-status',false)}
+    }
     show('occupancy-section',enhanced);show('line-occupancy-card',enhanced);
     if(enhanced)renderOccupancy(m.occupancy);
   }
@@ -451,7 +482,7 @@
     $('direction-select').disabled=!line;
     show('direction-control',directions.length>1||!!requestedDirection);
     if(requestedLine&&!line){
-      scopeNotice('Sin datos para esta línea.');show('punctual-explanation',false);
+      scopeNotice('Sin datos para esta línea.');show('punctual-explanation',false);show('frequency-reference-note',false);
       show('prediction-note',false);show('metric-coverage',false);show('sample-distribution',false);
       $('sample-bands').replaceChildren();
       for(const id of ['punctual-headline','frequency-headline','occupancy-headline'])text(id,'Sin datos');
